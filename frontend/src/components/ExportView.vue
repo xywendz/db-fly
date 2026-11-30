@@ -4,7 +4,6 @@ import { useWorkspace, type Tab } from "@/stores/workspace";
 import * as api from "@/api/client";
 import type { Cell, QueryOutcome, Row } from "@/types/domain";
 import Icon from "./ui/Icon.vue";
-import EmptyState from "./ui/EmptyState.vue";
 
 const props = defineProps<{ tab: Tab }>();
 const store = useWorkspace();
@@ -42,6 +41,7 @@ const exported = ref<{ name: string; detail: string } | null>(null);
 /** data = 仅数据；structure_data = 表结构 + 数据。 */
 const exportMode = ref<"data" | "structure_data">("data");
 const ddl = ref("");
+const dropSql = ref("");
 
 // 整个数据库导出相关状态
 const dbStructure = ref(true);
@@ -101,11 +101,13 @@ watch(connName, () => {
   dbContent.value = "";
   outcome.value = null;
   redisContent.value = "";
+  ddl.value = "";
+  dropSql.value = "";
   // 确保数据库下拉框有可选项（与表名下拉框行为一致）。
   if (connName.value) store.loadDatabases(connName.value).catch(() => {});
 }, { immediate: true });
 
-watch([source, exportMode, tableName], () => { ddl.value = ""; });
+watch([source, exportMode, dbName, tableName], () => { ddl.value = ""; dropSql.value = ""; });
 watch(source, () => { dbContent.value = ""; });
 // 任一导出配置变更即清除"已导出"状态，避免完成提示与实际配置不一致。
 watch(
@@ -254,19 +256,32 @@ async function load() {
     });
     if (!sqlTarget.value) sqlTarget.value = tableName.value.trim();
     ddl.value = "";
+    dropSql.value = "";
+    const warnings: string[] = [];
     if (exportMode.value === "structure_data" && source.value === "table" && isRelational.value) {
+      const refObj = { database: dbName.value, name: tableName.value.trim() };
       try {
-        ddl.value = await api.showCreateObject(connName.value, {
-          database: dbName.value,
-          name: tableName.value.trim(),
-        });
+        ddl.value = await api.showCreateObject(connName.value, refObj);
       } catch (e: any) {
-        store.setStatus(`无法读取表结构，将只导出数据：${e?.message ?? e}`, "warn");
+        warnings.push(`无法读取表结构：${e?.message ?? e}`);
+      }
+      try {
+        const drop = await api.previewDropObject(connName.value, refObj);
+        dropSql.value = drop.statements
+          .map((s) => s.trim().replace(/;+$/, "") + ";")
+          .join("\n");
+      } catch (e: any) {
+        warnings.push(`无法生成 DROP TABLE 语句：${e?.message ?? e}`);
       }
     }
+    const details = [
+      ddl.value ? "含建表语句" : "",
+      dropSql.value ? "含 DROP TABLE" : "",
+      ...warnings,
+    ].filter(Boolean).join("；");
     store.setStatus(
-      `已读取 ${rows.value.length} 行用于导出${ddl.value ? "（含建表语句）" : ""}`,
-      "ok",
+      `已读取 ${rows.value.length} 行用于导出${details ? `（${details}）` : ""}`,
+      warnings.length ? "warn" : "ok",
     );
   } catch (e: any) {
     error.value = e?.message ?? String(e);
@@ -344,17 +359,23 @@ function buildContent(): string {
   return lines.join("\r\n");
 }
 
-/** SQL 格式把 CREATE TABLE 合并进同一个文件；其他格式单独产出 .schema.sql。 */
+/** SQL 格式把 DROP TABLE + CREATE TABLE 合并进同一个文件；其他格式单独产出 .schema.sql。 */
+function structureContent(): string {
+  const parts = [`-- 表结构：${tableName.value.trim()}`];
+  if (dropSql.value) parts.push(dropSql.value);
+  parts.push(ddl.value.trim());
+  return parts.join("\n") + "\n";
+}
 function mainContent(): string {
   if (isDatabase.value) return dbContent.value;
   if (redisMode.value) return redisContent.value;
   if (format.value === "sql" && withStructure.value) {
-    return `-- 表结构：${tableName.value.trim()}\n${ddl.value.trim()}\n\n` + buildContent();
+    return structureContent() + "\n" + buildContent();
   }
   return buildContent();
 }
 function schemaContent(): string {
-  return `-- 表结构：${tableName.value.trim()}\n${ddl.value.trim()}\n`;
+  return structureContent();
 }
 function saveFile(content: string, name: string) {
   const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -552,7 +573,7 @@ async function copy() {
                 : kind === 'mongodb' ? 'MongoDB 集合以文档形式导出，仅包含数据。' : '该类型仅支持导出数据。' }}</span>
             </div>
             <span v-if="exportMode === 'structure_data'" class="field-hint">
-              SQL 格式会把 CREATE TABLE 与 INSERT 合并为一个文件；其他格式会额外下载 {{ schemaFileName }}。
+              SQL 格式会把 DROP TABLE、CREATE TABLE 与 INSERT 合并为一个文件；其他格式会额外下载 {{ schemaFileName }}。
             </span>
             <template v-if="!redisMode">
               <div class="row wrap" style="gap: 6px">
@@ -590,69 +611,6 @@ async function copy() {
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <Icon name="eye" :size="14" /><h4>3 · 预览</h4>
-          <span class="grow"></span>
-          <button class="btn btn-sm" :disabled="busy" @click="load">
-            <span v-if="busy" class="spinner" style="width: 12px; height: 12px"></span>
-            <Icon v-else name="refresh" :size="12" /> {{ isDatabase ? "生成导出" : "读取数据" }}
-          </button>
-        </div>
-        <div class="card-body">
-          <EmptyState
-            v-if="!isDatabase && !redisMode && !outcome"
-            :compact="true"
-            icon="table"
-            title="尚未读取数据"
-            description="设置数据来源后点击「读取数据」，确认内容无误再导出。"
-          />
-          <EmptyState
-            v-else-if="redisMode && !redisContent"
-            :compact="true"
-            icon="key"
-            title="尚未生成命令"
-            description="设置键模式后点击「读取数据」，将生成可回放的 Redis 命令脚本。"
-          />
-          <EmptyState
-            v-else-if="isDatabase && !dbContent"
-            :compact="true"
-            icon="database"
-            title="尚未生成整库脚本"
-            description="选择导出内容后点击「生成导出」，预览完整 SQL 脚本。"
-          />
-          <div v-else-if="isDatabase" class="scroll preview-scroll">
-            <pre class="code">{{ dbContent }}</pre>
-          </div>
-          <div v-else-if="redisMode" class="scroll preview-scroll">
-            <pre class="code">{{ redisContent }}</pre>
-          </div>
-          <template v-else>
-            <div class="scroll preview-scroll">
-              <table class="data-table">
-                <thead><tr><th class="rownum">#</th><th v-for="c in columns" :key="c.name">{{ c.name }}</th></tr></thead>
-                <tbody>
-                  <tr v-for="(r, i) in rows.slice(0, 50)" :key="i">
-                    <td class="rownum dim">{{ i + 1 }}</td>
-                    <td v-for="(c, ci) in columns" :key="ci" class="cell" :class="{ null: r[ci]?.null }">{{ textOf(r[ci]) }}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <span v-if="outcome && rows.length > 50" class="field-hint">仅预览前 50 行，导出包含全部 {{ rows.length }} 行。</span>
-            <div v-if="ddl" class="ddl-preview">
-              <div class="row" style="gap: 6px; margin-bottom: 6px">
-                <Icon name="code" :size="13" />
-                <strong style="font-size: 11px">表结构（{{ withStructure ? "随本次导出写出" : "仅供参考" }}）</strong>
-                <span class="grow"></span>
-                <span class="badge badge-info">{{ schemaFileName }}</span>
-              </div>
-              <pre class="code">{{ ddl }}</pre>
-            </div>
-          </template>
-        </div>
-      </div>
-
       <div v-if="error" class="alert alert-error"><Icon name="alert" :size="14" /><span class="grow">{{ error }}</span></div>
     </div>
 
@@ -666,7 +624,7 @@ async function copy() {
       </span>
       <span class="grow"></span>
       <span v-if="exported" class="badge badge-ok"><Icon name="check" :size="11" /> 已导出</span>
-      <button class="btn" :disabled="(isDatabase ? !dbContent : redisMode ? !redisContent : !outcome) || busy" @click="copy"><Icon name="copy" :size="13" /> 复制内容</button>
+      <button class="btn" :disabled="busy" @click="copy"><Icon name="copy" :size="13" /> 复制内容</button>
       <button class="btn btn-primary" :disabled="busy" @click="download">
         <span v-if="busy" class="spinner" style="width: 12px; height: 12px"></span>
         <Icon v-else name="download" :size="13" /> {{ busy ? "正在生成…" : exported ? "重新下载" : "生成并下载" }}
@@ -681,10 +639,6 @@ async function copy() {
 .page-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px; background: var(--bg); }
 .page-body > .card { flex-shrink: 0; }
 .sql-input { width: 100%; resize: vertical; }
-.preview-scroll { max-height: 360px; border: 1px solid var(--border); border-radius: var(--radius-sm); min-width: 0; white-space: pre-wrap; }
-.cell { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ddl-preview { margin-top: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; background: var(--surface-2); min-width: 0; }
-.ddl-preview pre { max-height: 160px; overflow: auto; white-space: pre-wrap; margin: 0; font-size: 10px; line-height: 1.6; }
 .field-hint.warn { color: var(--warn); }
 .export-done { flex-shrink: 0; margin: 8px 10px 0; padding: 9px 12px; font-size: var(--fs-sm); }
 </style>
