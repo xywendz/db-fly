@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,10 +57,12 @@ type QueryHistoryEntry struct {
 
 // Config 是配置文件的根结构。凭证不在此文件中。
 type Config struct {
-	Version      int                       `json:"version"`
-	Connections  []domain.ConnectionConfig `json:"connections"`
-	Preferences  Preferences               `json:"preferences"`
-	SavedQueries []SavedQuery              `json:"saved_queries,omitempty"`
+	Version     int                       `json:"version"`
+	Connections []domain.ConnectionConfig `json:"connections"`
+	Preferences Preferences               `json:"preferences"`
+	// SavedFolders 是收藏目录；旧配置中仅由收藏引用的目录会在读取时自动补齐。
+	SavedFolders []string     `json:"saved_folders,omitempty"`
+	SavedQueries []SavedQuery `json:"saved_queries,omitempty"`
 	// QueryHistory 仅用于兼容旧版 config.json；新数据一律写入 history.json。
 	QueryHistory []QueryHistoryEntry `json:"query_history,omitempty"`
 }
@@ -310,6 +314,96 @@ func RemoveConnection(cfg *Config, id string) bool {
 		}
 	}
 	return false
+}
+
+// CollectSavedFolders 返回去重排序后的目录列表，包含旧配置中仅由收藏引用的目录。
+func CollectSavedFolders(cfg *Config) []string {
+	out := make([]string, 0, len(cfg.SavedFolders)+len(cfg.SavedQueries))
+	seen := make(map[string]struct{}, cap(out))
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, name := range cfg.SavedFolders {
+		add(name)
+	}
+	for _, q := range cfg.SavedQueries {
+		add(q.Folder)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// EnsureSavedFolders 把旧配置中隐含的目录写回目录列表。
+func EnsureSavedFolders(cfg *Config) {
+	cfg.SavedFolders = CollectSavedFolders(cfg)
+}
+
+// HasSavedFolder 判断目录是否存在。
+func HasSavedFolder(cfg *Config, name string) bool {
+	for _, f := range cfg.SavedFolders {
+		if f == name {
+			return true
+		}
+	}
+	return false
+}
+
+// AddSavedFolder 新增目录；已存在时不重复添加。
+func AddSavedFolder(cfg *Config, name string) bool {
+	if HasSavedFolder(cfg, name) {
+		return false
+	}
+	cfg.SavedFolders = append(cfg.SavedFolders, name)
+	return true
+}
+
+// RenameSavedFolder 重命名目录，并把该目录下的收藏迁移到新名称。
+func RenameSavedFolder(cfg *Config, oldName, newName string) bool {
+	found := false
+	for i := range cfg.SavedFolders {
+		if cfg.SavedFolders[i] == oldName {
+			cfg.SavedFolders[i] = newName
+			found = true
+		}
+	}
+	if found {
+		for i := range cfg.SavedQueries {
+			if cfg.SavedQueries[i].Folder == oldName {
+				cfg.SavedQueries[i].Folder = newName
+			}
+		}
+	}
+	return found
+}
+
+// RemoveSavedFolder 删除目录，并把该目录下的收藏移回根目录（不删除收藏本身）。
+func RemoveSavedFolder(cfg *Config, name string) bool {
+	found := false
+	kept := cfg.SavedFolders[:0]
+	for _, f := range cfg.SavedFolders {
+		if f == name {
+			found = true
+			continue
+		}
+		kept = append(kept, f)
+	}
+	cfg.SavedFolders = kept
+	if found {
+		for i := range cfg.SavedQueries {
+			if cfg.SavedQueries[i].Folder == name {
+				cfg.SavedQueries[i].Folder = ""
+			}
+		}
+	}
+	return found
 }
 
 // UpsertSavedQuery 按 ID 或（目录+名称）新增/更新收藏，目录内名称唯一。

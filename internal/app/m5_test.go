@@ -360,6 +360,90 @@ func TestHistoryFavoritesAndPreferences(t *testing.T) {
 	}
 }
 
+func TestSavedFolderUseCases(t *testing.T) {
+	a, _ := newM5App(t)
+
+	if _, err := a.SaveSavedFolder("  "); !domain.IsCode(err, domain.CodeValidation) {
+		t.Fatalf("空目录名应被拒绝: %v", err)
+	}
+	folders, err := a.SaveSavedFolder(" 报表 ")
+	if err != nil || len(folders) != 1 || folders[0] != "报表" {
+		t.Fatalf("新建目录失败: %v / %v", folders, err)
+	}
+	folders, err = a.SaveSavedFolder("报表")
+	if err != nil || len(folders) != 1 || folders[0] != "报表" {
+		t.Fatalf("重复新建目录应幂等: %v / %v", folders, err)
+	}
+
+	q, err := a.SaveSavedQuery(config.SavedQuery{Name: "daily", Folder: "报表", Text: "SELECT 1"})
+	if err != nil || q.Folder != "报表" {
+		t.Fatalf("保存收藏失败: %+v / %v", q, err)
+	}
+	folders, err = a.ListSavedFolders()
+	if err != nil || len(folders) != 1 || folders[0] != "报表" {
+		t.Fatalf("收藏目录列表错误: %v / %v", folders, err)
+	}
+
+	if _, err := a.RenameSavedFolder("报表", "运维"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := a.ListSavedQueries()
+	if err != nil || len(list) != 1 || list[0].Folder != "运维" || list[0].Name != "daily" {
+		t.Fatalf("重命名目录未迁移收藏: %+v / %v", list, err)
+	}
+	if _, err := a.SaveSavedFolder("报表"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RenameSavedFolder("运维", "报表"); !domain.IsCode(err, domain.CodeValidation) {
+		t.Fatalf("重命名到已存在目录应被拒绝: %v", err)
+	}
+
+	if _, err := a.DeleteSavedFolder("不存在"); !domain.IsCode(err, domain.CodeNotFound) {
+		t.Fatalf("删除不存在的目录应报 NotFound: %v", err)
+	}
+	folders, err = a.DeleteSavedFolder("运维")
+	if err != nil || len(folders) != 1 || folders[0] != "报表" {
+		t.Fatalf("删除目录失败: %v / %v", folders, err)
+	}
+	list, err = a.ListSavedQueries()
+	if err != nil || len(list) != 1 || list[0].Folder != "" || list[0].Name != "daily" {
+		t.Fatalf("删除目录应保留收藏并移回根目录: %+v / %v", list, err)
+	}
+}
+
+func TestDeleteFolderRenamesConflictingFavorite(t *testing.T) {
+	a, _ := newM5App(t)
+	if _, err := a.SaveSavedQuery(config.SavedQuery{Name: "test", Text: "SELECT root"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SaveSavedQuery(config.SavedQuery{Name: "test", Folder: "test", Text: "SELECT folder"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SaveSavedQuery(config.SavedQuery{Name: "test（原目录 test）", Text: "SELECT occupied"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.DeleteSavedFolder("test"); err != nil {
+		t.Fatalf("删除目录不应因同名收藏失败: %v", err)
+	}
+	list, err := a.ListSavedQueries()
+	if err != nil || len(list) != 3 {
+		t.Fatalf("收藏数量错误: %+v / %v", list, err)
+	}
+	names := make(map[string]bool, len(list))
+	for _, q := range list {
+		if q.Folder != "" {
+			t.Fatalf("目录删除后仍有收藏留在目录中: %+v", q)
+		}
+		names[q.Name] = true
+	}
+	for _, want := range []string{"test", "test（原目录 test）", "test（原目录 test 2）"} {
+		if !names[want] {
+			t.Fatalf("缺少重命名后的收藏 %q: %+v", want, list)
+		}
+	}
+}
+
 // docResultSet 给既有 fakeResultSet 补上文档型结果集的 Document 行为。
 type docResultSet struct {
 	*fakeResultSet

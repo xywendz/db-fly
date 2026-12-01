@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { useWorkspace } from "@/stores/workspace";
 import * as api from "@/api/client";
 import type { SavedQuery } from "@/types/domain";
@@ -11,6 +11,7 @@ const KINDS = ["mysql", "postgresql", "sqlserver", "oracle", "sqlite", "mongodb"
 
 const store = useWorkspace();
 const items = ref<SavedQuery[]>([]);
+const storedFolders = ref<string[]>([]);
 const query = ref("");
 const folderFilter = ref("");
 const loading = ref(false);
@@ -25,10 +26,19 @@ const form = reactive<{ name: string; folder: string; kind: string; connection: 
   text: "",
 });
 
+const NEW_FOLDER = "__new_folder__";
+const newFolderName = ref("");
+const newFolderInput = ref<HTMLInputElement | null>(null);
+
+const folderDialog = ref(false);
+const folderSaving = ref(false);
+const folderForm = reactive({ oldName: "", name: "" });
+
 const rootLabel = "（根目录）";
 
+// 目录是独立实体，空目录也要出现在筛选和分组中；旧数据由收藏的 folder 兜底。
 const folders = computed(() => {
-  const set = new Set<string>();
+  const set = new Set<string>(storedFolders.value);
   for (const it of items.value) if (it.folder) set.add(it.folder);
   return [...set].sort();
 });
@@ -66,7 +76,12 @@ watch(() => store.favoritesRev, refresh);
 async function refresh() {
   loading.value = true;
   try {
-    items.value = await api.listSavedQueries();
+    const [saved, names] = await Promise.all([
+      api.listSavedQueries(),
+      api.listSavedFolders().catch(() => []),
+    ]);
+    items.value = saved;
+    storedFolders.value = names;
   } catch (e: any) {
     store.setStatus(e?.message ?? "收藏加载失败", "error");
   } finally {
@@ -111,7 +126,14 @@ function openCreate() {
   form.connection = store.activeConn;
   form.kind = connKind(store.activeConn);
   form.text = store.activeTab?.type === "query" ? store.activeTab.sql || "" : "";
+  newFolderName.value = "";
   editing.value = true;
+}
+
+function onFolderChange() {
+  if (form.folder !== NEW_FOLDER) return;
+  newFolderName.value = "";
+  void nextTick(() => newFolderInput.value?.focus());
 }
 
 async function save() {
@@ -120,12 +142,21 @@ async function save() {
     store.setStatus("请填写收藏名称", "warn");
     return;
   }
+  let folder = form.folder.trim();
+  if (folder === NEW_FOLDER) {
+    folder = newFolderName.value.trim();
+    if (!folder) {
+      store.setStatus("请填写新目录名称", "warn");
+      return;
+    }
+  }
   saving.value = true;
   try {
+    if (form.folder === NEW_FOLDER) await api.saveSavedFolder(folder);
     const q: Omit<SavedQuery, "updated_at"> = {
       id: "",
       name,
-      folder: form.folder.trim(),
+      folder,
       kind: form.kind || undefined,
       connection: form.connection || undefined,
       database: form.connection ? store.activeDb || undefined : undefined,
@@ -159,6 +190,67 @@ async function del(it: SavedQuery) {
     store.setStatus(e?.message ?? "删除失败", "error");
   }
 }
+
+function openCreateFolder() {
+  folderForm.oldName = "";
+  folderForm.name = "";
+  folderDialog.value = true;
+}
+
+function openRenameFolder(name: string) {
+  folderForm.oldName = name;
+  folderForm.name = name;
+  folderDialog.value = true;
+}
+
+async function saveFolder() {
+  const name = folderForm.name.trim();
+  if (!name) {
+    store.setStatus("请填写目录名称", "warn");
+    return;
+  }
+  folderSaving.value = true;
+  try {
+    if (folderForm.oldName) {
+      await api.renameSavedFolder(folderForm.oldName, name);
+      if (folderFilter.value === folderForm.oldName) folderFilter.value = name;
+      store.notify(`目录已重命名为「${name}」`, "ok");
+    } else {
+      await api.saveSavedFolder(name);
+      store.notify(`已新建目录「${name}」`, "ok");
+    }
+    folderDialog.value = false;
+    await refresh();
+  } catch (e: any) {
+    store.setStatus(e?.message ?? "目录保存失败", "error");
+  } finally {
+    folderSaving.value = false;
+  }
+}
+
+async function delFolder(name: string) {
+  const inFolder = items.value.filter((it) => (it.folder || "") === name);
+  const conflicts = inFolder.filter((it) =>
+    items.value.some((other) => other !== it && !other.folder && other.name === it.name),
+  ).length;
+  const ok = await store.confirm({
+    title: "删除目录",
+    message: inFolder.length
+      ? `将删除目录「${name}」，其中 ${inFolder.length} 条收藏会移回根目录（不会删除收藏）${conflicts ? `；其中 ${conflicts} 条与根目录同名，将自动改名保留` : ""}。`
+      : `将删除空目录「${name}」。`,
+    danger: true,
+    confirmText: "删除",
+  });
+  if (!ok) return;
+  try {
+    await api.deleteSavedFolder(name);
+    if (folderFilter.value === name) folderFilter.value = "";
+    await refresh();
+    store.setStatus(`已删除目录「${name}」${conflicts ? "，同名收藏已自动改名保留" : ""}`, "ok");
+  } catch (e: any) {
+    store.setStatus(e?.message ?? "删除目录失败", "error");
+  }
+}
 </script>
 
 <template>
@@ -169,6 +261,7 @@ async function del(it: SavedQuery) {
       <span class="badge">{{ items.length }}</span>
       <span class="grow"></span>
       <button class="btn btn-icon" title="新建收藏" @click="openCreate"><Icon name="plus" :size="14" /></button>
+      <button class="btn btn-icon" title="新建目录" @click="openCreateFolder"><Icon name="folder" :size="14" /></button>
       <button class="btn btn-icon" title="刷新" @click="refresh"><Icon name="refresh" :size="14" /></button>
       <button class="btn btn-icon" title="关闭面板" @click="store.togglePanel('favorites')"><Icon name="close" :size="14" /></button>
     </div>
@@ -190,6 +283,10 @@ async function del(it: SavedQuery) {
           <Icon name="folder" :size="12" />
           <span class="grow">{{ g.folder || rootLabel }}</span>
           <span class="faint">{{ g.items.length }}</span>
+          <template v-if="g.folder">
+            <button class="btn btn-icon group-btn" title="重命名目录" @click="openRenameFolder(g.folder)"><Icon name="edit" :size="12" /></button>
+            <button class="btn btn-icon group-btn" title="删除目录" @click="delFolder(g.folder)"><Icon name="trash" :size="12" /></button>
+          </template>
         </div>
         <div v-for="(it, i) in g.items" :key="it.id || g.folder + '/' + it.name + i" class="side-item">
           <div class="row" style="gap: 6px">
@@ -225,8 +322,18 @@ async function del(it: SavedQuery) {
       <div class="fav-form">
         <div class="field"><label class="field-label">名称 *</label><input v-model="form.name" placeholder="例如：常用统计" /></div>
         <div class="field"><label class="field-label">目录</label>
-          <input v-model="form.folder" list="fav-folders" placeholder="留空为根目录，如 运维 / 报表" />
-          <datalist id="fav-folders"><option v-for="f in folders" :key="f" :value="f"></option></datalist>
+          <div class="folder-select">
+            <Icon name="folder" :size="13" />
+            <select v-model="form.folder" class="grow" @change="onFolderChange">
+              <option value="">{{ rootLabel }}</option>
+              <option v-for="f in folders" :key="f" :value="f">{{ f }}</option>
+              <option :value="NEW_FOLDER">＋ 新建目录…</option>
+            </select>
+          </div>
+          <div v-if="form.folder === NEW_FOLDER" class="new-folder-row">
+            <input ref="newFolderInput" v-model="newFolderName" class="grow" placeholder="输入新目录名称" @keyup.enter="save" />
+            <span class="faint" style="font-size: 10px">保存收藏时创建</span>
+          </div>
         </div>
         <div class="field"><label class="field-label">数据库类型</label>
           <select v-model="form.kind">
@@ -253,6 +360,22 @@ async function del(it: SavedQuery) {
         </button>
       </template>
     </Modal>
+
+    <Modal :open="folderDialog" :title="folderForm.oldName ? '重命名目录' : '新建目录'" :width="'420px'" :close-on-mask="false" @close="folderDialog = false">
+      <div class="fav-form">
+        <div class="field">
+          <label class="field-label">目录名称 *</label>
+          <input v-model="folderForm.name" placeholder="例如：运维 / 报表" @keyup.enter="saveFolder" />
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="folderDialog = false">取消</button>
+        <button class="btn btn-primary" :disabled="folderSaving" @click="saveFolder">
+          <span v-if="folderSaving" class="spinner" style="width: 12px; height: 12px"></span>
+          <Icon v-else name="save" :size="13" /> 保存目录
+        </button>
+      </template>
+    </Modal>
   </div>
 </template>
 
@@ -265,6 +388,7 @@ async function del(it: SavedQuery) {
 .side-list { flex: 1; min-height: 0; padding: 6px; }
 .group-head { display: flex; align-items: center; gap: 5px; padding: 6px 4px 3px; color: var(--text-faint); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
 .group-head .grow { flex: 1; }
+.group-head .group-btn { width: 18px; height: 18px; }
 .side-item { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; margin-bottom: 6px; background: var(--surface-2); }
 .side-pre { margin: 6px 0; max-height: 58px; overflow: hidden; color: var(--text-dim); font-size: 10px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; cursor: pointer; }
 .side-pre:hover { color: var(--text); }
@@ -273,5 +397,9 @@ async function del(it: SavedQuery) {
 .fav-form .field { display: flex; flex-direction: column; gap: 4px; }
 .fav-form .field-label { font-size: 11px; color: var(--text-faint); }
 .fav-form input, .fav-form select, .fav-form textarea { width: 100%; box-sizing: border-box; }
+.folder-select { display: flex; align-items: center; gap: 6px; color: var(--text-dim); }
+.folder-select select { flex: 1; min-width: 0; width: auto; }
+.new-folder-row { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px dashed var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.new-folder-row input { flex: 1; min-width: 0; width: auto; }
 .fav-form textarea { resize: vertical; font-family: var(--mono); font-size: 12px; line-height: 1.5; }
 </style>

@@ -161,5 +161,10 @@ export const clearHistory = () => call<boolean>(raw.ClearHistory(), false);
 export const listSavedQueries = () => call<any[]>(raw.ListSavedQueries(), false);
 export const saveSavedQuery = (q: any) => call<any>(raw.SaveSavedQuery(q), false);
 export const deleteSavedQuery = (id: string) => call<boolean>(raw.DeleteSavedQuery(id), false);
+export const listSavedFolders = () => call<string[]>(raw.ListSavedFolders(), false);
+export const saveSavedFolder = (name: string) => call<string[]>(raw.SaveSavedFolder(name), false);
+export const renameSavedFolder = (oldName: string, newName: string) =>
+  call<string[]>(raw.RenameSavedFolder(oldName, newName), false);
+export const deleteSavedFolder = (name: string) => call<string[]>(raw.DeleteSavedFolder(name), false);
 export const listPreferences = () => call<any>(raw.ListPreferences(), false);
 export const savePreferences = (p: any) => call<boolean>(raw.SavePreferences(p), false);

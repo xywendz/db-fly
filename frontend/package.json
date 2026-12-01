@@ -12,7 +12,7 @@
     "typecheck": "vue-tsc --noEmit",
     "preview": "vite preview --mode gui",
     "preview:web": "vite preview --mode web",
-    "generate:bindings": "wails3 generate bindings -names -i -d ./src/bindings ./internal/bridge"
+    "generate:bindings": "wails3 generate bindings -names -i -d ./src/bindings ../internal/bridge"
   },
   "dependencies": {
     "@wailsio/runtime": "^3.0.0",

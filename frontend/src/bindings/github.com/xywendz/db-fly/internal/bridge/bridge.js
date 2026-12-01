@@ -70,6 +70,15 @@ export function ConnectionCapabilities(conn) {
 }
 
 /**
+ * DeleteSavedFolder 删除收藏目录并把其中收藏移回根目录。
+ * @param {string} name
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function DeleteSavedFolder(name) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.DeleteSavedFolder", name);
+}
+
+/**
  * DeleteSavedQuery 按 ID 或名称删除收藏。
  * @param {string} nameOrID
  * @returns {$CancellablePromise<boolean>}
@@ -218,6 +227,14 @@ export function ListPreferences() {
 }
 
 /**
+ * ListSavedFolders 返回全部收藏目录。
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function ListSavedFolders() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.ListSavedFolders");
+}
+
+/**
  * ListSavedQueries 返回全部收藏。
  * @returns {$CancellablePromise<config$0.SavedQuery[] | null>}
  */
@@ -286,16 +303,6 @@ export function PreviewCreateDatabase(conn, spec) {
 }
 
 /**
- * PreviewDropDatabase 生成删库脚本（仅预览，会包含清理活动会话的语句）。
- * @param {string} conn
- * @param {string} name
- * @returns {$CancellablePromise<domain$0.Script>}
- */
-export function PreviewDropDatabase(conn, name) {
-    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.PreviewDropDatabase", conn, name);
-}
-
-/**
  * PreviewCreateTable 生成建表脚本（仅预览）。
  * @param {string} conn
  * @param {domain$0.TableDefinition} def
@@ -313,6 +320,16 @@ export function PreviewCreateTable(conn, def) {
  */
 export function PreviewDataEdit(conn, req) {
     return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.PreviewDataEdit", conn, req);
+}
+
+/**
+ * PreviewDropDatabase 生成删库脚本（仅预览，会包含清理活动会话的语句）。
+ * @param {string} conn
+ * @param {string} name
+ * @returns {$CancellablePromise<domain$0.Script>}
+ */
+export function PreviewDropDatabase(conn, name) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.PreviewDropDatabase", conn, name);
 }
 
 /**
@@ -357,6 +374,16 @@ export function RemoveConnection(nameOrID) {
 }
 
 /**
+ * RenameSavedFolder 重命名收藏目录并迁移其中的收藏。
+ * @param {string} oldName
+ * @param {string} newName
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function RenameSavedFolder(oldName, newName) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.RenameSavedFolder", oldName, newName);
+}
+
+/**
  * SaveConnection 新增或更新连接。password 为空且 replacePassword=false 时保留已有凭证。
  * @param {domain$0.ConnectionConfig} c
  * @param {string} password
@@ -374,6 +401,15 @@ export function SaveConnection(c, password, replacePassword) {
  */
 export function SavePreferences(p) {
     return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SavePreferences", p);
+}
+
+/**
+ * SaveSavedFolder 新建收藏目录。
+ * @param {string} name
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function SaveSavedFolder(name) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SaveSavedFolder", name);
 }
 
 /**

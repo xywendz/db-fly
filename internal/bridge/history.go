@@ -36,6 +36,26 @@ func (b *Bridge) DeleteSavedQuery(nameOrID string) (bool, error) {
 	return true, nil
 }
 
+// ListSavedFolders 返回全部收藏目录。
+func (b *Bridge) ListSavedFolders() ([]string, error) {
+	return b.app.ListSavedFolders()
+}
+
+// SaveSavedFolder 新建收藏目录。
+func (b *Bridge) SaveSavedFolder(name string) ([]string, error) {
+	return b.app.SaveSavedFolder(name)
+}
+
+// RenameSavedFolder 重命名收藏目录并迁移其中的收藏。
+func (b *Bridge) RenameSavedFolder(oldName, newName string) ([]string, error) {
+	return b.app.RenameSavedFolder(oldName, newName)
+}
+
+// DeleteSavedFolder 删除收藏目录并把其中收藏移回根目录。
+func (b *Bridge) DeleteSavedFolder(name string) ([]string, error) {
+	return b.app.DeleteSavedFolder(name)
+}
+
 // ListPreferences 返回当前偏好。
 func (b *Bridge) ListPreferences() (config.Preferences, error) {
 	return b.app.Preferences()

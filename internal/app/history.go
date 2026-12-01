@@ -180,6 +180,7 @@ func (a *App) SaveSavedQuery(q config.SavedQuery) (config.SavedQuery, error) {
 	}
 	q.UpdatedAt = time.Now()
 	err := a.mutateConfig(func(cfg *config.Config) error {
+		config.EnsureSavedFolders(cfg)
 		if q.Kind == "" && q.Connection != "" {
 			if c, ok := config.FindConnection(cfg, q.Connection); ok {
 				q.Kind = string(c.Kind)
@@ -191,6 +192,7 @@ func (a *App) SaveSavedQuery(q config.SavedQuery) (config.SavedQuery, error) {
 					"目录 %q 中已存在收藏 %q", q.Folder, q.Name)
 			}
 		}
+		config.AddSavedFolder(cfg, q.Folder)
 		config.UpsertSavedQuery(cfg, q)
 		return nil
 	})
@@ -200,7 +202,7 @@ func (a *App) SaveSavedQuery(q config.SavedQuery) (config.SavedQuery, error) {
 	return q, nil
 }
 
-// DeleteSavedQuery 按 ID 或名称删除收藏。
+// DeleteSavedQuery 按 ID 或名称删除收藏。目录会保留，便于继续收藏。
 func (a *App) DeleteSavedQuery(nameOrID string) error {
 	return a.mutateConfig(func(cfg *config.Config) error {
 		if !config.RemoveSavedQuery(cfg, nameOrID) {
@@ -209,6 +211,131 @@ func (a *App) DeleteSavedQuery(nameOrID string) error {
 		}
 		return nil
 	})
+}
+
+// ListSavedFolders 返回全部收藏目录，包含旧配置中仅由收藏引用的目录。
+func (a *App) ListSavedFolders() ([]string, error) {
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	return config.CollectSavedFolders(cfg), nil
+}
+
+// SaveSavedFolder 新建目录；同名目录视为已存在，直接返回当前列表。
+func (a *App) SaveSavedFolder(name string) ([]string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, domain.NewError(domain.CodeValidation, "saved_folder", "目录名称不能为空")
+	}
+	var folders []string
+	err := a.mutateConfig(func(cfg *config.Config) error {
+		config.EnsureSavedFolders(cfg)
+		config.AddSavedFolder(cfg, name)
+		folders = config.CollectSavedFolders(cfg)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return folders, nil
+}
+
+// RenameSavedFolder 重命名目录，并把目录下收藏迁移到新名称。
+func (a *App) RenameSavedFolder(oldName, newName string) ([]string, error) {
+	oldName, newName = strings.TrimSpace(oldName), strings.TrimSpace(newName)
+	if oldName == "" || newName == "" {
+		return nil, domain.NewError(domain.CodeValidation, "saved_folder", "目录名称不能为空")
+	}
+	if oldName == newName {
+		return a.ListSavedFolders()
+	}
+	var folders []string
+	err := a.mutateConfig(func(cfg *config.Config) error {
+		config.EnsureSavedFolders(cfg)
+		if !config.HasSavedFolder(cfg, oldName) {
+			return domain.NewError(domain.CodeNotFound, "saved_folder", "目录 %q 不存在", oldName)
+		}
+		if config.HasSavedFolder(cfg, newName) {
+			return domain.NewError(domain.CodeValidation, "saved_folder", "目录 %q 已存在", newName)
+		}
+		for _, q := range cfg.SavedQueries {
+			if q.Folder != oldName {
+				continue
+			}
+			for _, other := range cfg.SavedQueries {
+				if other.Folder == newName && other.Name == q.Name {
+					return domain.NewError(domain.CodeValidation, "saved_folder",
+						"目录 %q 中已存在收藏 %q", newName, q.Name)
+				}
+			}
+		}
+		config.RenameSavedFolder(cfg, oldName, newName)
+		folders = config.CollectSavedFolders(cfg)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return folders, nil
+}
+
+// rootNameTaken 判断名称在移动目标（根目录或待删除目录）中是否已被占用。
+func rootNameTaken(items []config.SavedQuery, name, oldFolder string, skip int) bool {
+	for i, q := range items {
+		if i == skip || (q.Folder != "" && q.Folder != oldFolder) {
+			continue
+		}
+		if q.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// uniqueRootName 为移回根目录的收藏生成不重复的名称，避免覆盖同名收藏。
+func uniqueRootName(items []config.SavedQuery, name, oldFolder string, skip int) string {
+	if !rootNameTaken(items, name, oldFolder, skip) {
+		return name
+	}
+	base := fmt.Sprintf("%s（原目录 %s）", name, oldFolder)
+	if !rootNameTaken(items, base, oldFolder, skip) {
+		return base
+	}
+	for n := 2; ; n++ {
+		candidate := fmt.Sprintf("%s（原目录 %s %d）", name, oldFolder, n)
+		if !rootNameTaken(items, candidate, oldFolder, skip) {
+			return candidate
+		}
+	}
+}
+
+// DeleteSavedFolder 删除目录，并把目录下收藏移回根目录（不删除收藏本身）。
+func (a *App) DeleteSavedFolder(name string) ([]string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, domain.NewError(domain.CodeValidation, "saved_folder", "目录名称不能为空")
+	}
+	var folders []string
+	err := a.mutateConfig(func(cfg *config.Config) error {
+		config.EnsureSavedFolders(cfg)
+		if !config.HasSavedFolder(cfg, name) {
+			return domain.NewError(domain.CodeNotFound, "saved_folder", "目录 %q 不存在", name)
+		}
+		for i := range cfg.SavedQueries {
+			if cfg.SavedQueries[i].Folder != name {
+				continue
+			}
+			cfg.SavedQueries[i].Name = uniqueRootName(cfg.SavedQueries, cfg.SavedQueries[i].Name, name, i)
+		}
+		config.RemoveSavedFolder(cfg, name)
+		folders = config.CollectSavedFolders(cfg)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return folders, nil
 }
 
 // SavePreferences 持久化 GUI/CLI 共享偏好。

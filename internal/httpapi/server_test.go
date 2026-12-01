@@ -311,3 +311,25 @@ func TestRPCDispatchWithSession(t *testing.T) {
 		t.Fatalf("bad argument = %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestSavedFolderRPC(t *testing.T) {
+	_, h, _ := newTestServer(t, true, "")
+	cookie := register(t, h, "folder-user", "password123", "")
+
+	checks := []struct {
+		method string
+		args   string
+		want   string
+	}{
+		{"SaveSavedFolder", `["报表"]`, "报表"},
+		{"ListSavedFolders", `[]`, "报表"},
+		{"RenameSavedFolder", `["报表","运维"]`, "运维"},
+		{"DeleteSavedFolder", `["运维"]`, `"result":[]`},
+	}
+	for _, c := range checks {
+		rec := postRPC(t, h, cookie, c.method, c.args)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), c.want) {
+			t.Fatalf("%s = %d %s", c.method, rec.Code, rec.Body.String())
+		}
+	}
+}

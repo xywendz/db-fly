@@ -39,8 +39,9 @@ var allowedMethods = map[string]struct{}{
 	"ImportFile": {},
 	// 历史 / 收藏 / 信息
 	"Info": {}, "ListHistory": {}, "ClearHistory": {}, "ListSavedQueries": {},
-	"SaveSavedQuery": {}, "DeleteSavedQuery": {}, "ListPreferences": {},
-	"SavePreferences": {},
+	"SaveSavedQuery": {}, "DeleteSavedQuery": {},
+	"ListSavedFolders": {}, "SaveSavedFolder": {}, "RenameSavedFolder": {}, "DeleteSavedFolder": {},
+	"ListPreferences": {}, "SavePreferences": {},
 }
 
 type rpcRequest struct {
