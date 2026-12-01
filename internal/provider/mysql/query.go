@@ -114,6 +114,11 @@ func (e *queryExecutor) Explain(ctx context.Context, q domain.Query) (domain.Res
 	return e.Execute(ctx, q)
 }
 
+// RenderStatement 实现 domain.StatementRenderer：返回实际执行的语句文本，供历史记录使用。
+func (e *queryExecutor) RenderStatement(q domain.Query) (string, error) {
+	return prepareStatement(q)
+}
+
 // prepareStatement 生成表数据浏览语句（支持 filter / sort），或原样返回自定义 SQL。
 func prepareStatement(q domain.Query) (string, error) {
 	return sqlkit.BuildPreview(sqlkit.SelectDialect{

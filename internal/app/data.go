@@ -6,6 +6,7 @@ import (
 
 	"github.com/xywendz/db-fly/internal/domain"
 	"github.com/xywendz/db-fly/internal/platform/audit"
+	"github.com/xywendz/db-fly/internal/platform/config"
 )
 
 // 结果集编辑统一走「结构化变更 → 模块生成参数化脚本 → 预览确认 → 回写」。
@@ -77,6 +78,11 @@ func (a *App) PreviewDataEdit(ctx context.Context, conn string, req domain.EditR
 
 // ApplyDataEdit 执行已经过预览确认的数据变更。只读连接一律拒绝。
 func (a *App) ApplyDataEdit(ctx context.Context, conn string, req domain.EditRequest) (domain.EditResult, error) {
+	return a.applyDataEdit(ctx, conn, req, true)
+}
+
+// applyDataEdit 的 record=false 供批量导入使用：一次导入只记一条聚合历史。
+func (a *App) applyDataEdit(ctx context.Context, conn string, req domain.EditRequest, record bool) (domain.EditResult, error) {
 	if err := validateEditRequest(req); err != nil {
 		return domain.EditResult{}, err
 	}
@@ -94,6 +100,21 @@ func (a *App) ApplyDataEdit(ctx context.Context, conn string, req domain.EditReq
 		Statement: strings.Join(result.Statements, "\n"),
 		Rows:      int64(result.Applied), OK: err == nil, Error: errorText(err),
 	})
+	if record {
+		// 数据回写也必须留下语句：成功时用实际执行的语句，失败时回退到预览语句，
+		// 这样历史里能看到「打算执行什么」，而不只是一条失败标记。
+		statements := result.Statements
+		if err != nil || len(statements) == 0 {
+			if previews, previewErr := s.Data().Preview(ctx, req); previewErr == nil {
+				statements = previews
+			}
+		}
+		a.recordStatementsHistory(config.QueryHistoryEntry{
+			Connection: c.Name, Kind: string(c.Kind), Action: "data_edit",
+			Database: req.Ref.Database, Language: string(languageOfCaps(s.Capabilities())),
+			Rows: int64(result.Applied), OK: err == nil, Error: errorText(err),
+		}, statements)
+	}
 	return result, err
 }
 

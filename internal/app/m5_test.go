@@ -43,14 +43,18 @@ func (m *testMetadata) Describe(context.Context, domain.ObjectRef) (domain.Table
 
 type testSession struct {
 	domain.Session
-	caps domain.CapabilitySet
-	data domain.DataEditor
-	meta domain.MetadataBrowser
+	caps   domain.CapabilitySet
+	data   domain.DataEditor
+	meta   domain.MetadataBrowser
+	schema domain.SchemaEditor
+	query  domain.QueryExecutor
 }
 
 func (s *testSession) Capabilities() domain.CapabilitySet { return s.caps }
 func (s *testSession) Data() domain.DataEditor            { return s.data }
 func (s *testSession) Metadata() domain.MetadataBrowser   { return s.meta }
+func (s *testSession) Schema() domain.SchemaEditor        { return s.schema }
+func (s *testSession) Query() domain.QueryExecutor        { return s.query }
 
 func editCaps() domain.CapabilitySet {
 	return domain.CapabilitySet{

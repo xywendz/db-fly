@@ -247,6 +247,23 @@ func buildESSort(terms []domain.SortTerm) []any {
 	return out
 }
 
+// RenderStatement 实现 domain.StatementRenderer：把 DSL / 表数据浏览请求渲染成等价的
+// REST 调用（POST /<index>/_search + 请求体），供历史与审计记录使用（不执行）。
+func (e *queryExecutor) RenderStatement(q domain.Query) (string, error) {
+	if text := strings.TrimSpace(q.Text); text != "" {
+		return text, nil
+	}
+	spec, err := parseSearchSpec(q, e.cfg)
+	if err != nil {
+		return "", err
+	}
+	body, err := json.MarshalIndent(spec.Body, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return "POST /" + spec.Index + "/_search\n" + string(body), nil
+}
+
 func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
 	if q.Language != "" && q.Language != domain.LangESDSL {
 		return nil, domain.NewError(domain.CodeUnsupported, "es.query",

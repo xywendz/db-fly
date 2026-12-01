@@ -1,16 +1,23 @@
 package app
 
 import (
+	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xywendz/db-fly/internal/domain"
 	"github.com/xywendz/db-fly/internal/platform/config"
+	"github.com/xywendz/db-fly/internal/provider"
 )
 
 const (
-	maxHistoryEntries = 200
+	// maxHistoryEntries 是本地历史默认保留的条数（最新在前，超出即丢弃最旧记录）。
+	maxHistoryEntries = 500
 	maxHistoryText    = 4000
+	// maxHistoryStatements 限制单条历史里保留的语句条数，避免一次批量导入
+	// 把整个历史文件撑爆；被截断时会在末尾标注语句总数。
+	maxHistoryStatements = 20
 )
 
 // recordHistory 保存可重放的完整语句。写入失败不影响查询本身的结果。
@@ -22,11 +29,107 @@ func (a *App) recordHistory(e config.QueryHistoryEntry) {
 		e.At = time.Now()
 	}
 	if len(e.Text) > maxHistoryText {
-		e.Text = e.Text[:maxHistoryText] + "…"
+		e.Text = truncateUTF8(e.Text, maxHistoryText) + "…"
 	}
 	_ = a.mutateHistory(func(items []config.QueryHistoryEntry) ([]config.QueryHistoryEntry, error) {
 		return config.AppendHistoryEntries(items, e, maxHistoryEntries), nil
 	})
+}
+
+// truncateUTF8 按字节上限截断文本，但不会把多字节字符切成非法 UTF-8。
+func truncateUTF8(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// recordStatementsHistory 记录一次「多语句操作」（结构变更 / 数据回写 / 导入）的完整语句文本。
+// 语句由各数据库模块生成，通用层只负责拼接与裁剪，不参与方言拼接。
+func (a *App) recordStatementsHistory(e config.QueryHistoryEntry, statements []string) {
+	e.Text = joinStatements(statements)
+	a.recordHistory(e)
+}
+
+// joinStatements 把语句列表拼成一条可读文本：丢弃空语句与重复分号，
+// 超过上限时只保留前 maxHistoryStatements 条，并在末尾标注语句总数。
+func joinStatements(statements []string) string {
+	cleaned := make([]string, 0, len(statements))
+	for _, stmt := range statements {
+		stmt = strings.TrimSuffix(strings.TrimSpace(stmt), ";")
+		if stmt != "" {
+			cleaned = append(cleaned, stmt)
+		}
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	limit := len(cleaned)
+	note := ""
+	if limit > maxHistoryStatements {
+		limit = maxHistoryStatements
+		note = fmt.Sprintf("\n-- …（共 %d 条语句，仅保留前 %d 条）", len(cleaned), limit)
+	}
+	return strings.Join(cleaned[:limit], ";\n") + note
+}
+
+// languageOfScript 把脚本格式映射为历史条目使用的查询语言，便于表现层按语言高亮与重放。
+func languageOfScript(format string) domain.QueryLanguage {
+	switch format {
+	case "mongo_command":
+		return domain.LangMongoFilter
+	case "redis_command":
+		return domain.LangRedis
+	case "es_command":
+		return domain.LangESDSL
+	default:
+		return domain.LangSQL
+	}
+}
+
+// languageOfCaps 由能力声明推导默认查询语言，通用层不按数据库类型分支。
+func languageOfCaps(caps domain.CapabilitySet) domain.QueryLanguage {
+	switch {
+	case caps.Has(domain.CapKeyValues):
+		return domain.LangRedis
+	case caps.Has(domain.CapMongoFilter):
+		return domain.LangMongoFilter
+	case caps.Has(domain.CapESDSL):
+		return domain.LangESDSL
+	default:
+		return domain.LangSQL
+	}
+}
+
+// languageOfKind 是 languageOfCaps 的按连接类型入口，供没有会话的场景（如导入日志）使用。
+func languageOfKind(kind domain.Kind) domain.QueryLanguage {
+	caps, err := provider.Capabilities(kind)
+	if err != nil {
+		return domain.LangSQL
+	}
+	return languageOfCaps(caps)
+}
+
+// statementText 返回本次查询实际执行的语句文本：自定义查询直接用输入，
+// 「浏览表数据」（Text 为空、由模块生成方言语句）则向模块索取生成的语句，
+// 保证历史里始终留有可追溯的 SQL / 命令，而不是空记录。
+func statementText(sess domain.Session, q domain.Query) string {
+	if text := strings.TrimSpace(q.Text); text != "" {
+		return text
+	}
+	renderer, ok := sess.Query().(domain.StatementRenderer)
+	if !ok {
+		return ""
+	}
+	text, err := renderer.RenderStatement(q)
+	if err != nil {
+		return ""
+	}
+	return text
 }
 
 // ListHistory 返回最近的查询/导入记录（最新在前）。limit<=0 表示全部。

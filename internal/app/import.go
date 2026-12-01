@@ -89,6 +89,8 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 		edits = append(edits, domain.RowEdit{Kind: domain.EditInsert, Values: row})
 	}
 	out.Statements = len(edits)
+	// executed 收集本次导入实际执行的语句，供历史记录保留可追溯的 SQL。
+	executed := make([]string, 0, len(edits))
 
 	if opts.DryRun {
 		previews, err := a.PreviewDataEdit(ctx, conn, domain.EditRequest{
@@ -104,12 +106,15 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 
 	for start := 0; start < len(edits); start += opts.BatchSize {
 		end := minInt(start+opts.BatchSize, len(edits))
-		res, err := a.ApplyDataEdit(ctx, conn, domain.EditRequest{
+		res, err := a.applyDataEdit(ctx, conn, domain.EditRequest{
 			Ref: ref, Edits: edits[start:end], Transaction: opts.Transaction,
 			Documents: sliceDocuments(rawDocs, start, end),
-		})
+		}, false)
+		executed = append(executed, res.Statements...)
 		if err != nil {
-			return out, fmt.Errorf("第 %d~%d 行导入失败: %w", start+1, end, err)
+			wrapped := fmt.Errorf("第 %d~%d 行导入失败: %w", start+1, end, err)
+			a.logImport(conn, ref, path, out, executed, wrapped)
+			return out, wrapped
 		}
 		out.Result.Applied += res.Applied
 		room := 20 - len(out.Result.Statements)
@@ -118,7 +123,7 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 				res.Statements[:minInt(room, len(res.Statements))]...)
 		}
 	}
-	a.logImport(conn, ref, path, out)
+	a.logImport(conn, ref, path, out, executed, nil)
 	return out, nil
 }
 
@@ -141,33 +146,51 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 		out.Preview = trimStrings(statements, 20)
 		return out, nil
 	}
+	executed := make([]string, 0, len(statements))
 	for i, stmt := range statements {
 		res, err := a.execStatement(ctx, conn, stmt, ref.Database, false)
+		executed = append(executed, stmt)
 		if err != nil {
-			return out, fmt.Errorf("第 %d 条语句执行失败: %w", i+1, err)
+			wrapped := fmt.Errorf("第 %d 条语句执行失败: %w", i+1, err)
+			a.logImport(conn, ref, path, out, executed, wrapped)
+			return out, wrapped
 		}
 		out.Result.Applied++
 		if len(out.Result.Statements) < 20 {
 			out.Result.Statements = append(out.Result.Statements, res.Statement)
 		}
 	}
-	a.logImport(conn, ref, path, out)
+	a.logImport(conn, ref, path, out, executed, nil)
 	return out, nil
 }
 
-func (a *App) logImport(conn string, ref domain.ObjectRef, path string, out ImportOutcome) {
+// logImport 记录导入的审计与历史。历史里保存实际执行的语句文本（按上限裁剪），
+// 而不是一句「导入 xxx.csv」的描述，保证导入操作同样可以回看与重放。
+func (a *App) logImport(conn string, ref domain.ObjectRef, path string, out ImportOutcome, statements []string, importErr error) {
 	c, err := a.cfgOf(conn)
 	if err != nil {
 		return
 	}
 	a.Audit.Log(audit.Entry{
 		Connection: c.Name, Kind: string(c.Kind), Action: "import",
-		Statement: path + " (" + out.Format + ")", Rows: int64(out.Result.Applied), OK: true,
+		Statement: path + " (" + out.Format + ")", Rows: int64(out.Result.Applied),
+		OK: importErr == nil, Error: errorText(importErr),
 	})
+	if len(statements) == 0 {
+		statements = out.Result.Statements
+	}
+	text := joinStatements(statements)
+	// 结构化文件导入的语句来自模块生成，补一行来源注释便于区分同名数据；
+	// SQL 脚本本身可能已带注释，直接使用原文。
+	if text != "" && out.Format != "sql" {
+		text = fmt.Sprintf("-- 导入 %s → %s（%s，%d 行）\n%s",
+			filepath.Base(path), ref.String(), out.Format, out.Result.Applied, text)
+	}
 	a.recordHistory(config.QueryHistoryEntry{
 		Connection: c.Name, Kind: string(c.Kind), Action: "import",
-		Database: ref.Database, Rows: int64(out.Result.Applied), OK: true,
-		Text: fmt.Sprintf("导入 %s → %s（%s，%d 行）", path, ref.String(), out.Format, out.Result.Applied),
+		Database: ref.Database, Language: string(languageOfKind(c.Kind)),
+		Text: text, Rows: int64(out.Result.Applied),
+		OK: importErr == nil, Error: errorText(importErr),
 	})
 }
 

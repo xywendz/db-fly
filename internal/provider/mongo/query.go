@@ -342,6 +342,44 @@ func applyMeta(spec *querySpec, doc bson.M) {
 	}
 }
 
+// RenderStatement 实现 domain.StatementRenderer：把浏览/查询请求渲染成等价的 MongoDB 命令文本，
+// 供历史与审计记录使用（不执行）。
+func (e *queryExecutor) RenderStatement(q domain.Query) (string, error) {
+	if text := strings.TrimSpace(q.Text); text != "" {
+		return text, nil
+	}
+	spec, err := parseQuerySpec(q)
+	if err != nil {
+		return "", err
+	}
+	command := bson.M{}
+	if spec.Pipeline != nil {
+		command["aggregate"] = spec.Collection
+		command["pipeline"] = spec.Pipeline
+		command["cursor"] = bson.M{}
+	} else {
+		command["find"] = spec.Collection
+		command["filter"] = spec.Filter
+		if spec.Sort != nil {
+			command["sort"] = spec.Sort
+		}
+		if spec.Projection != nil {
+			command["projection"] = spec.Projection
+		}
+		if spec.Skip > 0 {
+			command["skip"] = spec.Skip
+		}
+		if spec.Limit > 0 {
+			command["limit"] = spec.Limit
+		}
+	}
+	encoded, err := json.MarshalIndent(command, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
 func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
 	if q.Language != "" && q.Language != domain.LangMongoFilter && q.Language != domain.LangMongoPipeline {
 		return nil, domain.NewError(domain.CodeUnsupported, "mongo.query",

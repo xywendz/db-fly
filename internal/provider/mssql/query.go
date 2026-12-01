@@ -35,13 +35,10 @@ func (e *queryExecutor) acquire(ctx context.Context, database string) (*sql.Conn
 	return conn, nil
 }
 
-func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
-	if q.Language != "" && q.Language != domain.LangSQL {
-		return nil, domain.NewError(domain.CodeUnsupported, "sqlserver.query",
-			"SQL Server 模块只支持 T-SQL，收到 %q", q.Language)
-	}
-	// 表数据浏览支持 filter / sort：由通用构建器按 T-SQL 方言生成 SELECT。
-	statement, err := sqlkit.BuildPreview(sqlkit.SelectDialect{
+// RenderStatement 实现 domain.StatementRenderer：生成表数据浏览的 T-SQL（支持 filter / sort），
+// 或原样返回自定义 SQL，供历史与审计记录使用。
+func (e *queryExecutor) RenderStatement(q domain.Query) (string, error) {
+	return sqlkit.BuildPreview(sqlkit.SelectDialect{
 		Quoter: sqlkit.TSQLQuoter,
 		Qualified: func(ref domain.ObjectRef) (string, error) {
 			return quoteQualified("", defaultSchema(ref.Schema), ref.Name)
@@ -61,6 +58,14 @@ func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.Res
 			return ""
 		},
 	}, q)
+}
+
+func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
+	if q.Language != "" && q.Language != domain.LangSQL {
+		return nil, domain.NewError(domain.CodeUnsupported, "sqlserver.query",
+			"SQL Server 模块只支持 T-SQL，收到 %q", q.Language)
+	}
+	statement, err := e.RenderStatement(q)
 	if err != nil {
 		return nil, err
 	}

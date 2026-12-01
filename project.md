@@ -88,7 +88,8 @@ db-fly 是一个**模块化、多数据库、跨平台**的数据库客户端：
 - 文件导入：SQL 脚本、CSV、TSV、Excel（`.xlsx`/`.xlsm`）、JSON 数组、NDJSON；结构化文件统一转成 `EditInsert` 结构化变更，支持 `--dry-run`、分批、事务。
 
 **辅助能力**
-- 查询历史（最近 200 条，可重放）、收藏（名称唯一、跨 GUI/CLI 共享、可直接执行）。
+- 查询历史（默认保留最近 **500** 条，可重放）、收藏（名称唯一、跨 GUI/CLI 共享、可直接执行）。
+- **所有数据库操作的 SQL 都进入历史**：查询 / 执行计划 / 单条执行、结构变更脚本（`apply_script`）、数据回写（`data_edit`）、导入（`import`）均记录实际执行的语句文本；「浏览表数据」这类由模块生成语句的查询，经可选端口 `domain.StatementRenderer` 取回生成的方言 SQL / 命令后再记录，因此历史条目不会出现「有记录、无语句」。单条历史最多保留 20 条语句（超出标注总数），文本上限 4000 字符。
 - 结果导出 CSV / JSON、审计日志、主题偏好持久化。
 
 ### 1.5 关键业务流程
@@ -108,7 +109,7 @@ provider 生成方言脚本（Script / Preview 文本）
       ↓
 provider 执行（参数化语句 / 数据库命令，可选事务）
       ↓
-审计日志 + 查询历史
+审计日志 + 查询历史（记录脚本原文，action=apply_script / data_edit / import）
 ```
 
 **查询**
@@ -256,6 +257,7 @@ db-fly/
 | `ResultSet` | 流式结果集 | `Columns`、`Next`、`Row`、`Document`、`NextResultSet`、`Close` |
 | `DataEditor` | 结果集数据回写 | `Preview`、`Apply` |
 | `TableMaintenance`（可选） | 清空表数据脚本 | `TableActionScript`；不支持的模块返回 `nil` |
+| `StatementRenderer`（可选） | 把 `Query` 渲染成实际执行的方言语句/命令文本，仅用于历史与审计 | `RenderStatement`；`sqlkit.QueryRunner` 已提供通用实现 |
 
 核心实体（`entity.go`）：`ConnectionConfig`、`Script`（含 `Database` 用于按库分池）、`Query`（含 `Filter` / `Sort` / `Conditions` / `OrderTerms` / `Offset`）、`FilterCondition` / `SortTerm`、`ResultPage`、`QueryOutcome`、`EditRequest` / `RowEdit` / `EditResult`、`TableSchema` / `ColumnSpec` / `SchemaChange`、`TableAction` 等。
 
@@ -306,7 +308,8 @@ db-fly/
 
 | 文件 | 内容 | 权限 |
 | --- | --- | --- |
-| `config.json` | 连接定义、偏好、收藏、查询历史（**不含密码**） | `0600` |
+| `config.json` | 连接定义、偏好、收藏（**不含密码**） | `0600` |
+| `history.json` | 查询历史（默认保留最近 500 条，含实际执行的 SQL / 命令文本；旧版 `config.json` 中的 `query_history` 首次启动时自动迁移） | `0600` |
 | `secrets.json` | 加密的连接密码 | `0600` |
 | `audit.log` | JSONL 审计记录（脱敏） | `0600` |
 | `credential.salt` | 非 Windows 平台密钥派生盐 | — |
@@ -792,7 +795,8 @@ Web 模式支持用户注册、登录、登出；每个用户的连接配置、�
 <DB_FLY_DATA_DIR>/
 ├── users.json                  # 0600，账号表（id / 用户名 / bcrypt 哈希 / 创建时间）
 └── users/<随机 hex ID>/
-    ├── config.json             # 连接、收藏、历史、偏好
+    ├── config.json             # 连接、收藏、偏好
+    ├── history.json            # 该用户查询历史（默认 500 条，含 SQL）
     ├── secrets.json            # 该用户数据库密码
     ├── credential.salt         # 非 Windows 凭证盐值
     ├── audit.log               # 该用户审计日志

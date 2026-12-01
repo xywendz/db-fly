@@ -64,6 +64,13 @@ type QueryExecutor interface {
 	Explain(ctx context.Context, q Query) (ResultSet, error)
 }
 
+// StatementRenderer 是可选端口：把 Query（表数据浏览的 Ref / Filter / Conditions /
+// OrderTerms / Offset 等）渲染成实际将要执行的方言语句或数据库命令文本，
+// 仅供历史与审计记录使用，不参与执行。未实现该端口的模块在 Text 为空时历史文本留空。
+type StatementRenderer interface {
+	RenderStatement(q Query) (string, error)
+}
+
 // ResultSet 是流式结果集。调用方应在 Close 之前完整消费或主动取消 context。
 type ResultSet interface {
 	Columns() []Column

@@ -63,6 +63,12 @@ func (r QueryRunner) Execute(ctx context.Context, q domain.Query) (domain.Result
 	return rs, nil
 }
 
+// RenderStatement 实现 domain.StatementRenderer：返回本次查询实际执行的方言语句文本，
+// 供历史与审计记录使用（浏览表数据时由 Ref / filter / sort / 分页生成 SELECT）。
+func (r QueryRunner) RenderStatement(q domain.Query) (string, error) {
+	return BuildPreview(r.Dialect, q)
+}
+
 // Exec 执行无结果集语句。
 func (r QueryRunner) Exec(ctx context.Context, statement, database string) (domain.ExecResult, error) {
 	stmt := strings.TrimSpace(statement)

@@ -28,7 +28,7 @@ onMounted(refresh);
 async function refresh() {
   loading.value = true;
   try {
-    items.value = await api.listHistory(300);
+    items.value = await api.listHistory(500);
   } catch (e: any) {
     store.setStatus(e?.message ?? "历史加载失败", "error");
   } finally {

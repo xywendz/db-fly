@@ -50,14 +50,7 @@ func (a *App) prepareQuery(ctx context.Context, conn string, q domain.Query) (do
 		// 由模块能力声明决定默认语言，通用层不按 Kind 分支。
 		q.Language = domain.LangSQL
 		if caps, capErr := provider.Capabilities(c.Kind); capErr == nil {
-			switch {
-			case caps.Has(domain.CapKeyValues):
-				q.Language = domain.LangRedis
-			case caps.Has(domain.CapMongoFilter):
-				q.Language = domain.LangMongoFilter
-			case caps.Has(domain.CapESDSL):
-				q.Language = domain.LangESDSL
-			}
+			q.Language = languageOfCaps(caps)
 		}
 	}
 	// Filter 非空且未指定对象时是「全库扫描/键匹配」模式（如 Redis SCAN），
@@ -125,15 +118,17 @@ func (a *App) executeOne(ctx context.Context, conn string, q domain.Query, sink 
 	start := time.Now()
 	rs, rsErr := sess.Query().Execute(execCtx, q)
 	outcome, err := consumeResult(sink, rs, rsErr, q, start)
+	// 历史记录实际执行的语句：自定义 SQL 用输入，浏览表数据时向模块索取生成的语句。
+	text := statementText(sess, q)
 	a.Audit.Log(audit.Entry{
 		Connection: c.Name, Kind: string(c.Kind), Action: "query",
-		Statement: q.Text, DurationMs: outcome.Summary.DurationMs,
+		Statement: text, DurationMs: outcome.Summary.DurationMs,
 		Rows: outcome.Summary.Rows, OK: err == nil, Error: errorText(err),
 	})
 	a.recordHistory(config.QueryHistoryEntry{
 		Connection: c.Name, Kind: string(c.Kind), Action: "query",
 		Database: q.Database, Collection: q.Collection, Language: string(q.Language),
-		Text: q.Text, Rows: outcome.Summary.Rows, DurationMs: outcome.Summary.DurationMs,
+		Text: text, Rows: outcome.Summary.Rows, DurationMs: outcome.Summary.DurationMs,
 		OK: err == nil, Error: errorText(err),
 	})
 	return outcome, err
@@ -209,7 +204,7 @@ func (a *App) execStatement(ctx context.Context, conn, statement, database strin
 	if record {
 		a.recordHistory(config.QueryHistoryEntry{
 			Connection: c.Name, Kind: string(c.Kind), Action: "exec",
-			Database: database, Language: string(domain.LangSQL),
+			Database: database, Language: string(languageOfKind(c.Kind)),
 			Text: statement, Rows: result.RowsAffected, OK: err == nil, Error: errorText(err),
 		})
 	}

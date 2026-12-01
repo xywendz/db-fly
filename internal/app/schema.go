@@ -8,6 +8,7 @@ import (
 
 	"github.com/xywendz/db-fly/internal/domain"
 	"github.com/xywendz/db-fly/internal/platform/audit"
+	"github.com/xywendz/db-fly/internal/platform/config"
 )
 
 // 结构变更一律走「生成脚本 → 预览确认 → ApplyScript 执行」，不做静默 DDL。
@@ -146,11 +147,21 @@ func (a *App) ApplyScript(ctx context.Context, conn string, script domain.Script
 		return domain.ApplyResult{}, err
 	}
 	result, err := s.Schema().Apply(ctx, script)
+	var affected int64
+	for _, outcome := range result.Outcomes {
+		affected += outcome.RowsAffected
+	}
 	a.Audit.Log(audit.Entry{
 		Connection: c.Name, Kind: string(c.Kind), Action: "apply_script",
 		Statement: script.Statements[0], OK: err == nil,
 		Error: errorText(err),
 	})
+	// 结构变更同样进入历史：记录本次执行的完整脚本，便于回看与重放。
+	a.recordStatementsHistory(config.QueryHistoryEntry{
+		Connection: c.Name, Kind: string(c.Kind), Action: "apply_script",
+		Database: script.Database, Language: string(languageOfScript(script.Format)),
+		Rows: affected, OK: err == nil, Error: errorText(err),
+	}, script.Statements)
 	if err != nil {
 		return domain.ApplyResult{}, err
 	}

@@ -17,6 +17,26 @@ type queryExecutor struct {
 	session *session
 }
 
+// RenderStatement 实现 domain.StatementRenderer：把原生命令或键浏览请求渲染成等价的 Redis 命令，
+// 供历史与审计记录使用（不执行）。
+func (e *queryExecutor) RenderStatement(q domain.Query) (string, error) {
+	if text := strings.TrimSpace(q.Text); text != "" {
+		return text, nil
+	}
+	if key := strings.TrimSpace(q.Ref.Name); key != "" {
+		return "TYPE " + key, nil
+	}
+	limit := q.MaxRows
+	if limit <= 0 {
+		limit = domain.DefaultMaxRows
+	}
+	pattern := strings.TrimSpace(q.Filter)
+	if pattern == "" {
+		pattern = "*"
+	}
+	return fmt.Sprintf("SCAN 0 MATCH %s COUNT %d", pattern, limit), nil
+}
+
 func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
 	if q.Language != "" && q.Language != domain.LangRedis {
 		return nil, domain.NewError(domain.CodeUnsupported, "redis.query",
