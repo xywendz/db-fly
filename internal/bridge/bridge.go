@@ -1,7 +1,7 @@
 // Package bridge 把业务内核（internal/app）以 JSON 门面方法的形式暴露给 Vue 前端。
 //
 // 设计原则：
-//   - 本包在任意平台都保持纯 Go：Wails 服务注册只在 service_windows.go（GUI 模式）中，
+//   - 本包在任意平台都保持纯 Go：Wails 服务注册只在 service_gui.go（Windows/macOS GUI）中，
 //     B/S 模式由 internal/httpapi 通过反射分发调用同一组方法，两者共用同一套 DTO。
 //   - 所有方法签名只使用 JSON 可序列化的参数与返回值，首参不暴露 Go 的 context.Context，
 //     由方法内部构造 context；错误统一以 (T, error) 形式返回，由 wails 转成 Promise 的
