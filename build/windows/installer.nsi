@@ -23,6 +23,11 @@
 !define APP_REG_KEY "Software\db-fly"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\db-fly"
 
+; Installer UI / file icon comes from the multi-size icon generated from logo.png
+; by build/gui.ps1 (expected cwd: build/windows).
+!define MUI_ICON "icon.ico"
+!define MUI_UNICON "icon.ico"
+
 Name "${APP_NAME}"
 OutFile "..\..\dist\db-fly-setup-windows-amd64.exe"
 InstallDir "$PROGRAMFILES64\${APP_NAME}"

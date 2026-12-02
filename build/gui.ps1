@@ -32,7 +32,8 @@ Write-Host "==> Frontend assets copied to $assets"
 # ---- 4. Application icon, derived from the repository-root logo.png ----
 # logo.png is the single source of truth. This step refreshes:
 #   cmd/db-fly-gui/icon.png             -> //go:embed, Options.Icon (Linux/macOS)
-#   build/windows/icon.ico             -> multi-size Windows icon
+#   build/windows/icon.ico             -> multi-size Windows icon (exe + NSIS installer)
+#   build/darwin/icon.icns             -> macOS bundle icon (used by build/gui.sh)
 #   cmd/db-fly-gui/rsrc_windows_*.syso -> linked into the .exe (Explorer/taskbar icon)
 $wails = Get-Command wails3 -ErrorAction SilentlyContinue
 if (-not $wails) {
@@ -48,9 +49,9 @@ $syso = Join-Path $guiDir "rsrc_windows_$arch.syso"
 Copy-Item -Force logo.png (Join-Path $guiDir "icon.png")
 New-Item -ItemType Directory -Force -Path $iconDir | Out-Null
 
-# The CLI also writes a Mac icon; redirect that unused file to TEMP on Windows.
-$macTmp = Join-Path $env:TEMP "db-fly-icon.icns"
-wails3 generate icons -input logo.png -windowsfilename $iconFile -macfilename $macTmp
+# The same logo also feeds the macOS bundle icon used by build/gui.sh.
+New-Item -ItemType Directory -Force -Path "build/darwin" | Out-Null
+wails3 generate icons -input logo.png -windowsfilename $iconFile -macfilename "build/darwin/icon.icns"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # generate syso is pure Go (winres): no windres / gcc needed for this step.

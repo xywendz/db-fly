@@ -1,8 +1,9 @@
-//go:build windows
+//go:build windows || darwin
 
 // db-fly 桌面程序入口（wails3 + Vue）。
 // wails3 v3 的 Windows 后端是纯 Go（CGO_ENABLED=0 即可），不需要 mingw-w64 gcc。
-// 非 Windows 平台由 stub.go 提供占位入口，保证 go build ./... / go test ./... 可用。
+// macOS 后端需要平台工具链（CGO_ENABLED=1），由 build/gui.sh 构建为 .app/.dmg。
+// 其余平台由 stub.go 提供占位入口，保证 go build ./... / go test ./... 可用。
 package main
 
 import (

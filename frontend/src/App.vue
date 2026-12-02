@@ -364,6 +364,17 @@ onUnmounted(() => {
             </div>
           </template>
           <p v-else class="dim" style="font-size: 12px; margin: 0">{{ about || "正在读取运行信息…" }}</p>
+          <div class="about-info-row">
+            <span class="about-label">仓库地址</span>
+            <span class="about-value">
+              <a
+                class="about-link mono"
+                href="https://github.com/xywendz/db-fly"
+                target="_blank"
+                rel="noopener noreferrer"
+              >https://github.com/xywendz/db-fly</a>
+            </span>
+          </div>
         </div>
 
         <div v-if="runtimeMode === 'gui'" class="about-section about-update">
@@ -434,6 +445,8 @@ onUnmounted(() => {
 .about-value { flex: 1; min-width: 0; font-size: var(--fs-xs); word-break: break-all; }
 .about-path { max-height: 32px; overflow: auto; }
 .about-kinds { display: flex; flex-wrap: wrap; gap: 5px; flex: 1; min-width: 0; }
+.about-link { color: var(--accent); text-decoration: none; word-break: break-all; }
+.about-link:hover { text-decoration: underline; }
 .about-update-title {
   display: flex; align-items: center; gap: 6px;
   font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); margin-bottom: 10px;
