@@ -31,7 +31,40 @@ type ImportOptions struct {
 	BatchSize   int
 	Transaction bool
 	DryRun      bool
+	JobID       string             // 一次导入的唯一标识，用于前端过滤事件
+	OnProgress  ImportProgressFunc // 仅 SQL 脚本导入使用；nil 表示不需要上报
 }
+
+// ImportProgressStage 描述一次导入进度事件的阶段。
+type ImportProgressStage string
+
+const (
+	ImportProgressStarted   ImportProgressStage = "started"
+	ImportProgressExecuting ImportProgressStage = "executing"
+	ImportProgressSucceeded ImportProgressStage = "succeeded"
+	ImportProgressFailed    ImportProgressStage = "failed"
+)
+
+// ImportProgress 是导入过程中推送给 UI 的状态快照。
+// SQL 字段只保留摘要，完整语句仍通过导入历史查看。
+type ImportProgress struct {
+	JobID     string              `json:"job_id,omitempty"`
+	Conn      string              `json:"conn"`
+	Format    string              `json:"format"`
+	File      string              `json:"file,omitempty"`
+	Stage     ImportProgressStage `json:"stage"`
+	Index     int                 `json:"index"`
+	Total     int                 `json:"total"`
+	Applied   int                 `json:"applied"`
+	SQL       string              `json:"sql,omitempty"`
+	Truncated bool                `json:"truncated,omitempty"`
+	Error     string              `json:"error,omitempty"`
+}
+
+// ImportProgressFunc 接收导入进度快照。回调不应阻塞或依赖导入结果。
+type ImportProgressFunc func(ImportProgress)
+
+const maxImportProgressSQLBytes = 300
 
 // ImportOutcome 汇总一次导入。Result.Applied 为实际写入的语句/文档数。
 type ImportOutcome struct {
@@ -53,7 +86,8 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 	if err != nil {
 		return ImportOutcome{}, err
 	}
-	if _, err := a.cfgOf(conn); err != nil {
+	c, err := a.cfgOf(conn)
+	if err != nil {
 		return ImportOutcome{}, err
 	}
 	if opts.BatchSize <= 0 {
@@ -69,6 +103,11 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 	_, rows, err := a.readTabular(ctx, conn, ref, path, format, opts)
 	if err != nil {
 		return ImportOutcome{}, err
+	}
+	if c.Kind == domain.KindMySQL {
+		if err := a.normalizeMySQLBITValues(ctx, conn, ref, rows); err != nil {
+			return ImportOutcome{}, err
+		}
 	}
 	// JSON/NDJSON 额外保留原始文档文本，供文档型数据库（如 Elasticsearch）无损回写。
 	var rawDocs []string
@@ -147,11 +186,38 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 		return out, nil
 	}
 	executed := make([]string, 0, len(statements))
+	file := filepath.Base(path)
+	report := func(stage ImportProgressStage, index int, stmt string, importErr error) {
+		if opts.OnProgress == nil {
+			return
+		}
+		summary, truncated := importProgressSQL(stmt)
+		progress := ImportProgress{
+			JobID:     opts.JobID,
+			Conn:      conn,
+			Format:    "sql",
+			File:      file,
+			Stage:     stage,
+			Index:     index,
+			Total:     len(statements),
+			Applied:   out.Result.Applied,
+			SQL:       summary,
+			Truncated: truncated,
+		}
+		if importErr != nil {
+			progress.Error = importErr.Error()
+		}
+		opts.OnProgress(progress)
+	}
+	report(ImportProgressStarted, 0, "", nil)
 	for i, stmt := range statements {
+		// 在真正写入数据库之前上报，UI 看到的就是“当前正在执行”的语句。
+		report(ImportProgressExecuting, i+1, stmt, nil)
 		res, err := a.execStatement(ctx, conn, stmt, ref.Database, false)
 		executed = append(executed, stmt)
 		if err != nil {
 			wrapped := fmt.Errorf("第 %d 条语句执行失败: %w", i+1, err)
+			report(ImportProgressFailed, i+1, stmt, wrapped)
 			a.logImport(conn, ref, path, out, executed, wrapped)
 			return out, wrapped
 		}
@@ -160,6 +226,7 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 			out.Result.Statements = append(out.Result.Statements, res.Statement)
 		}
 	}
+	report(ImportProgressSucceeded, len(statements), "", nil)
 	a.logImport(conn, ref, path, out, executed, nil)
 	return out, nil
 }
@@ -268,6 +335,45 @@ func (a *App) readTabular(ctx context.Context, conn string, ref domain.ObjectRef
 		}
 	}
 	return columns, rows, nil
+}
+
+// normalizeMySQLBITValues 按目标列类型把导入文本归一为十进制 BIT 值，
+// 同时接受十进制、0x 十六进制与 0b 二进制输入；NULL/空串保持原样。
+func (a *App) normalizeMySQLBITValues(ctx context.Context, conn string, ref domain.ObjectRef, rows []map[string]*string) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	s, err := a.Session(ctx, conn)
+	if err != nil {
+		return err
+	}
+	schema, err := s.Metadata().Describe(ctx, ref)
+	if err != nil {
+		return domain.WrapError(domain.CodeValidation, "import", err, "读取表结构失败，无法解析 BIT 列")
+	}
+	bits := make(map[string]bool)
+	for _, col := range schema.Columns {
+		if domain.IsBITType(col.DataType) || domain.IsBITType(col.RawType) {
+			bits[col.Name] = true
+		}
+	}
+	if len(bits) == 0 {
+		return nil
+	}
+	for _, row := range rows {
+		for name, vp := range row {
+			if !bits[name] || vp == nil || strings.TrimSpace(*vp) == "" {
+				continue
+			}
+			v, perr := domain.ParseBIT(*vp)
+			if perr != nil {
+				return domain.WrapError(domain.CodeValidation, "import", perr, "列 %s 的 BIT 值 %q 无效", name, *vp)
+			}
+			text := strconv.FormatUint(v, 10)
+			row[name] = &text
+		}
+	}
+	return nil
 }
 
 func (a *App) tableColumns(ctx context.Context, conn string, ref domain.ObjectRef) ([]string, error) {
@@ -500,6 +606,15 @@ func isEmptyRecord(record []string) bool {
 		}
 	}
 	return true
+}
+
+// importProgressSQL 生成适合事件推送的 UTF-8 安全 SQL 摘要。
+func importProgressSQL(stmt string) (string, bool) {
+	stmt = strings.TrimSpace(stmt)
+	if len(stmt) <= maxImportProgressSQLBytes {
+		return stmt, false
+	}
+	return truncateUTF8(stmt, maxImportProgressSQLBytes) + "…", true
 }
 
 func trimStrings(in []string, n int) []string {

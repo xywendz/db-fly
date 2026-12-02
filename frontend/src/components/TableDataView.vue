@@ -54,7 +54,16 @@ const colNames = computed(() => pageCols.value.map((c) => c.name));
 const activeKeys = computed(() => (schema.value?.columns ?? []).filter((c) => c.primary_key).map((c) => c.name));
 const effectiveKeys = computed(() => (keyCols.value.length ? keyCols.value : activeKeys.value));
 const loadedRows = computed(() => outcome.value?.pages?.[0]?.rows?.length ?? 0);
-const canNext = computed(() => loadedRows.value >= maxRows.value);
+// 表数据浏览模式下后端返回的过滤后总行数；自定义 SQL 或计数失败时回退到当前页行数。
+const totalRows = computed(() => {
+  const value = outcome.value?.summary?.total_rows;
+  return typeof value === "number" && value >= 0 ? value : null;
+});
+const canNext = computed(() =>
+  totalRows.value !== null
+    ? page.value * maxRows.value < totalRows.value
+    : loadedRows.value >= maxRows.value,
+);
 const activeConditions = computed(() =>
   conditions.value.filter((c) => c.enabled !== false && c.column && (c.value ?? "") !== ""),
 );
@@ -131,7 +140,12 @@ async function refresh() {
     }
     outcome.value = res;
     originalRows.value = res.pages[0]?.rows ?? [];
-    store.setStatus(`${refObj.value.name} 已加载 ${loadedRows.value} 行`, "ok");
+    if (totalRows.value !== null) {
+      const scope = activeConditions.value.length ? "过滤后" : "表中";
+      store.setStatus(`${refObj.value.name} ${scope}共 ${totalRows.value} 行`, "ok");
+    } else {
+      store.setStatus(`${refObj.value.name} 已加载 ${loadedRows.value} 行`, "ok");
+    }
   } catch (e: any) {
     error.value = e?.message ?? String(e);
     store.setStatus(`加载失败：${error.value}`, "error");
@@ -519,7 +533,9 @@ async function deleteDocByIndex(i: number) {
         <Icon name="key" :size="11" /> {{ effectiveKeys.join(", ") }}
       </span>
       <span v-else class="badge badge-warn">未找到主键，编辑受限</span>
-      <span class="badge">{{ loadedRows }} 行</span>
+      <span class="badge" :title="totalRows !== null ? '当前页 ' + loadedRows + ' 行 / 共 ' + totalRows + ' 行' : '当前页行数'">
+        {{ totalRows !== null ? loadedRows + " / " + totalRows + " 行" : loadedRows + " 行" }}
+      </span>
     </div>
 
     <div v-if="showFilters" class="filter-card card">
@@ -611,7 +627,6 @@ async function deleteDocByIndex(i: number) {
       <button class="btn btn-sm" :disabled="!pendingCount" @click="clearPending">放弃修改</button>
       <span class="grow"></span>
       <span class="badge" :class="pendingCount ? 'badge-warn' : ''">待提交 {{ pendingCount }} 项</span>
-      <span class="faint" style="font-size: 11px">双击单元格编辑 · 勾选行可删除 · 新增行在表格下方空行填写（留空不提供，NULL 为空值）· 右键可复制 / 插入复制行</span>
     </div>
 
 

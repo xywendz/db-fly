@@ -1,7 +1,9 @@
 // B/S 模式运行时：HTTP JSON-RPC 门面 + 用户会话 + 浏览器文件上传。
 // 仅在 `npm run build:web` / `npm run dev:web` (--mode web) 时被打进产物，
 // 因此 Web 产物完全不包含 @wailsio/runtime。
-import type { AuthUser, PickedFile, RawBridge, RuntimeMode } from "./types";
+import type { AuthUser, ImportProgressHandler, PickedFile, RawBridge, RuntimeMode } from "./types";
+
+export type { ImportProgressHandler } from "./types";
 
 export const runtimeMode: RuntimeMode = "web";
 
@@ -86,6 +88,11 @@ function selectFile(): Promise<File | null> {
   });
 }
 
+// B/S 模式使用浏览器下载目录，不提供服务端目录选择；保持接口同形。
+export async function pickExportDirectory(): Promise<string | null> {
+  return null;
+}
+
 // B/S 模式没有桌面更新流程；保留同名接口让共享组件保持同一形状。
 export async function checkForUpdates(): Promise<void> {
   return;
@@ -115,4 +122,21 @@ export async function pickImportFile(): Promise<PickedFile | null> {
     throw new Error(body?.message || `文件上传失败 (HTTP ${response.status})`);
   }
   return { path: body.path, name: body.name || file.name };
+}
+
+/** 订阅后端导入进度事件；Web 模式复用每条 SSE 连接，取消订阅时关闭连接。 */
+export function onImportProgress(handler: ImportProgressHandler): () => void {
+  const source = new EventSource("/api/events", { withCredentials: true });
+  source.onmessage = (event: MessageEvent<string>) => {
+    let payload: any;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (payload?.name !== "import:progress") return;
+    const progress = Array.isArray(payload.data) ? payload.data[0] : payload.data;
+    if (progress) handler(progress as Parameters<ImportProgressHandler>[0]);
+  };
+  return () => source.close();
 }

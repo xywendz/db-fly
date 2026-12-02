@@ -16,6 +16,7 @@ const (
 	CodeAuthFailed      ErrorCode = "auth_failed"
 	CodeConnection      ErrorCode = "connection"
 	CodeQuery           ErrorCode = "query"
+	CodeIO              ErrorCode = "io"
 	CodeSchema          ErrorCode = "schema"
 	CodeUnsupported     ErrorCode = "unsupported"
 	CodeNotImplemented  ErrorCode = "not_implemented"

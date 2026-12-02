@@ -64,6 +64,12 @@ type QueryExecutor interface {
 	Explain(ctx context.Context, q Query) (ResultSet, error)
 }
 
+// RowCounter 是可选端口：返回表数据浏览在当前过滤条件下的总行数。
+// 计数结果不应受 Query 的 Offset / MaxRows 影响；不支持的模块无需实现。
+type RowCounter interface {
+	Count(ctx context.Context, q Query) (int64, error)
+}
+
 // StatementRenderer 是可选端口：把 Query（表数据浏览的 Ref / Filter / Conditions /
 // OrderTerms / Offset 等）渲染成实际将要执行的方言语句或数据库命令文本，
 // 仅供历史与审计记录使用，不参与执行。未实现该端口的模块在 Text 为空时历史文本留空。

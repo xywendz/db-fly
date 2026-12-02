@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { useWorkspace, type Tab } from "@/stores/workspace";
 import * as api from "@/api/client";
+import { pickExportDirectory, runtimeMode } from "@/runtime";
 import type { Cell, QueryOutcome, Row } from "@/types/domain";
 import Icon from "./ui/Icon.vue";
 
@@ -29,7 +30,7 @@ const tableName = ref(props.tab.table ?? "");
 const source = ref<"table" | "sql" | "database">(props.tab.table ? "table" : props.tab.database ? "database" : "table");
 const sql = ref("");
 const maxRows = ref(5000);
-const format = ref<Format>("csv");
+const format = ref<Format>("sql");
 const includeHeader = ref(true);
 const nullText = ref("");
 const sqlTarget = ref(props.tab.table ?? "");
@@ -47,6 +48,8 @@ const dropSql = ref("");
 const dbStructure = ref(true);
 const dbData = ref(true);
 const dbContent = ref("");
+// GUI 模式可指定导出目录；Web 模式继续走浏览器下载。
+const exportDir = ref("");
 
 // Redis 命令导出（按连接类型选语言）
 const redisContent = ref("");
@@ -114,7 +117,7 @@ watch(
   () => [
     connName.value, dbName.value, tableName.value, source.value, format.value,
     exportMode.value, maxRows.value, sql.value, dbStructure.value, dbData.value,
-    includeHeader.value, nullText.value, targetIndex.value,
+    includeHeader.value, nullText.value, targetIndex.value, exportDir.value,
   ],
   () => { exported.value = null; },
   { flush: "sync" },
@@ -299,7 +302,10 @@ function quote(value: string, delimiter: string): string {
 }
 function sqlValue(cell: Cell | undefined): string {
   if (!cell || cell.null) return "NULL";
-  return `'${(cell.text ?? "").replace(/'/g, "''")}'`;
+  const text = cell.text ?? "";
+  // MySQL BIT 等数值单元格输出数字字面量，避免再导入时被当作字符串。
+  if (cell.kind === "number" && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return text;
+  return `'${text.replace(/'/g, "''")}'`;
 }
 
 function buildContent(): string {
@@ -389,41 +395,75 @@ function saveFile(content: string, name: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const hasExportDir = computed(() => runtimeMode === "gui" && !!exportDir.value);
+function savedHint(): string {
+  return hasExportDir.value ? `已保存到 ${exportDir.value}` : "请到浏览器下载目录查看";
+}
+function joinPath(dir: string, name: string): string {
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  const sep = trimmed.includes("\\") && !trimmed.includes("/") ? "\\" : "/";
+  return `${trimmed}${sep}${name}`;
+}
+
+async function pickDirectory() {
+  const dir = await pickExportDirectory();
+  if (!dir) return;
+  exportDir.value = dir;
+  exported.value = null;
+  store.setStatus(`导出目录已设为 ${dir}`, "ok");
+}
+
+async function saveOutput(content: string, name: string) {
+  if (hasExportDir.value) {
+    await api.saveExportFile(joinPath(exportDir.value, name), content);
+    return;
+  }
+  saveFile(content, name);
+}
+
 async function download() {
   exported.value = null;
-  if (isDatabase.value) {
-    if (!dbContent.value) { await loadDatabase(); if (!dbContent.value) return; }
-    const name = `${dbName.value.trim() || "database"}.sql`;
-    saveFile(dbContent.value, name);
-    const n = dbContent.value.split("\n").filter(Boolean).length;
-    exported.value = { name, detail: `约 ${n} 行 SQL 脚本` };
-    store.setStatus(`已导出数据库 ${dbName.value} → ${name}`, "ok");
-    return;
+  try {
+    if (isDatabase.value) {
+      if (!dbContent.value) { await loadDatabase(); if (!dbContent.value) return; }
+      const name = `${dbName.value.trim() || "database"}.sql`;
+      await saveOutput(dbContent.value, name);
+      const n = dbContent.value.split("\n").filter(Boolean).length;
+      exported.value = { name, detail: `约 ${n} 行 SQL 脚本` };
+      store.setStatus(`已导出数据库 ${dbName.value} → ${name}（${savedHint()}）`, "ok");
+      return;
+    }
+    if (redisMode.value) {
+      if (!redisContent.value) { await loadRedisExport(); if (!redisContent.value) return; }
+      const name = `${dbName.value.trim() || "redis"}.redis`;
+      await saveOutput(redisContent.value, name);
+      const n = redisContent.value.split("\n").filter(Boolean).length;
+      exported.value = { name, detail: `${n} 条 Redis 命令` };
+      store.setStatus(`已导出 ${n} 条 Redis 命令 → ${name}（${savedHint()}）`, "ok");
+      return;
+    }
+    if (!outcome.value) { await load(); if (!outcome.value) return; }
+    const bom = format.value === "csv" || format.value === "tsv" ? "\uFEFF" : "";
+    await saveOutput(bom + mainContent(), fileName.value);
+    const extra = withStructure.value && format.value !== "sql";
+    if (extra) {
+      if (hasExportDir.value) {
+        await saveOutput(schemaContent(), schemaFileName.value);
+      } else {
+        window.setTimeout(() => { void saveOutput(schemaContent(), schemaFileName.value); }, 400);
+      }
+    }
+    exported.value = {
+      name: fileName.value + (extra ? ` + ${schemaFileName.value}` : ""),
+      detail: `${rows.value.length} 行 · ${columns.value.length} 列`,
+    };
+    store.setStatus(
+      `已导出 ${rows.value.length} 行 → ${fileName.value}${extra ? ` + ${schemaFileName.value}` : ""}（${savedHint()}）`,
+      "ok",
+    );
+  } catch (e: any) {
+    store.setStatus(e?.message ?? "导出失败", "error");
   }
-  if (redisMode.value) {
-    if (!redisContent.value) { await loadRedisExport(); if (!redisContent.value) return; }
-    const name = `${dbName.value.trim() || "redis"}.redis`;
-    saveFile(redisContent.value, name);
-    const n = redisContent.value.split("\n").filter(Boolean).length;
-    exported.value = { name, detail: `${n} 条 Redis 命令` };
-    store.setStatus(`已导出 ${n} 条 Redis 命令 → ${name}`, "ok");
-    return;
-  }
-  if (!outcome.value) { await load(); if (!outcome.value) return; }
-  const bom = format.value === "csv" || format.value === "tsv" ? "\uFEFF" : "";
-  saveFile(bom + mainContent(), fileName.value);
-  const extra = withStructure.value && format.value !== "sql";
-  if (extra) {
-    window.setTimeout(() => saveFile(schemaContent(), schemaFileName.value), 400);
-  }
-  exported.value = {
-    name: fileName.value + (extra ? ` + ${schemaFileName.value}` : ""),
-    detail: `${rows.value.length} 行 · ${columns.value.length} 列`,
-  };
-  store.setStatus(
-    `已导出 ${rows.value.length} 行 → ${fileName.value}${extra ? ` + ${schemaFileName.value}` : ""}`,
-    "ok",
-  );
 }
 
 async function copy() {
@@ -472,7 +512,7 @@ async function copy() {
     <div v-if="exported" class="alert alert-ok export-done">
       <Icon name="check" :size="16" />
       <span class="grow">
-        <strong>导出已完成</strong> · {{ exported.name }}（{{ exported.detail }}）已生成，请到浏览器下载目录查看。
+        <strong>导出已完成</strong> · {{ exported.name }}（{{ exported.detail }}）{{ savedHint() }}。
       </span>
       <button class="btn btn-icon" style="width: 20px; height: 20px" title="关闭提示" @click="exported = null">
         <Icon name="close" :size="12" />
@@ -542,7 +582,7 @@ async function copy() {
             <span v-if="isES" class="field-hint">DSL 为 _search 请求体；可带 <code>index</code> 指定索引。size 会按「每表最多行数」限制。</span>
           </div>
           <div v-else class="field-hint">
-            将导出该数据库下所有表（结构与 / 或数据）。生成的是可回放的 SQL 脚本，请在下方选择导出内容后点击「生成并下载」。
+            将导出该数据库下所有表（结构与 / 或数据）。生成的是可回放的 SQL 脚本，请在第 2 步选择导出内容、第 3 步选择目录后点击「生成并下载」。
           </div>
         </div>
       </div>
@@ -556,7 +596,7 @@ async function copy() {
               <label class="check-line"><input type="checkbox" v-model="dbData" /> 导出数据（INSERT）</label>
             </div>
             <span v-if="!dbStructure && !dbData" class="field-hint warn">请至少选择结构或数据之一。</span>
-            <span class="field-hint">整库导出固定生成 SQL 脚本（包含所有表的建表语句与 INSERT）。每表最多取「每表最多行数」行。</span>
+            <span class="field-hint">整库导出固定生成 SQL 脚本；勾选表结构时，每张表都会先输出 DROP TABLE，再输出该表的 CREATE TABLE 与 INSERT。每表最多取「每表最多行数」行。</span>
           </template>
           <template v-else>
             <div v-if="isRelational" class="row wrap" style="gap: 14px">
@@ -611,6 +651,23 @@ async function copy() {
         </div>
       </div>
 
+      <div class="card">
+        <div class="card-head"><Icon name="folder" :size="14" /><h4>3 · 导出目录</h4></div>
+        <div class="card-body col" style="gap: 8px">
+          <template v-if="runtimeMode === 'gui'">
+            <button type="button" class="btn" @click="pickDirectory">
+              <Icon name="folder" :size="13" /> {{ exportDir ? "更换导出目录" : "选择导出目录" }}
+            </button>
+            <div v-if="exportDir" class="row wrap" style="gap: 6px">
+              <span class="badge badge-ok" :title="exportDir">{{ exportDir }}</span>
+              <button class="btn btn-sm" @click="exportDir = ''">清除目录</button>
+            </div>
+            <span v-else class="field-hint">选择后，导出的文件会写入该目录；未选择时仍可使用浏览器下载。</span>
+          </template>
+          <span v-else class="field-hint">Web 模式不支持写入服务端目录，导出文件会下载到浏览器默认目录。</span>
+        </div>
+      </div>
+
       <div v-if="error" class="alert alert-error"><Icon name="alert" :size="14" /><span class="grow">{{ error }}</span></div>
     </div>
 
@@ -627,7 +684,7 @@ async function copy() {
       <button class="btn" :disabled="busy" @click="copy"><Icon name="copy" :size="13" /> 复制内容</button>
       <button class="btn btn-primary" :disabled="busy" @click="download">
         <span v-if="busy" class="spinner" style="width: 12px; height: 12px"></span>
-        <Icon v-else name="download" :size="13" /> {{ busy ? "正在生成…" : exported ? "重新下载" : "生成并下载" }}
+        <Icon v-else name="download" :size="13" /> {{ busy ? "正在生成…" : exported ? (hasExportDir ? "重新导出" : "重新下载") : (hasExportDir ? "生成并保存到目录" : "生成并下载") }}
       </button>
     </div>
   </div>

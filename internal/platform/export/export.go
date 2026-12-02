@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 
@@ -67,7 +68,7 @@ func SQL(w io.Writer, table string, page domain.ResultPage, quote func(string) s
 			if cell.Null {
 				vals[i] = "NULL"
 			} else {
-				vals[i] = sqlStringLiteral(cell.Text)
+				vals[i] = sqlValue(cell)
 			}
 		}
 		if _, err := fmt.Fprintf(w, "INSERT INTO %s (%s) VALUES (%s);\n",
@@ -76,6 +77,16 @@ func SQL(w io.Writer, table string, page domain.ResultPage, quote func(string) s
 		}
 	}
 	return nil
+}
+
+var numericLiteralRe = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
+
+// sqlValue 保留数字单元格的数值语义（如 MySQL BIT），其他值输出为字符串字面量。
+func sqlValue(cell domain.Cell) string {
+	if cell.Kind == domain.ValueNumber && numericLiteralRe.MatchString(cell.Text) {
+		return cell.Text
+	}
+	return sqlStringLiteral(cell.Text)
 }
 
 // sqlStringLiteral 把字段值转成 SQL 字符串字面量：反斜杠与单引号各转义一次。

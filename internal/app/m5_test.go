@@ -31,6 +31,21 @@ func (e *testDataEditor) Apply(_ context.Context, req domain.EditRequest) (domai
 	}, nil
 }
 
+type recordingQueryExecutor struct {
+	domain.QueryExecutor
+	statements []string
+	failAt     int
+	err        error
+}
+
+func (e *recordingQueryExecutor) Exec(_ context.Context, statement, _ string) (domain.ExecResult, error) {
+	e.statements = append(e.statements, statement)
+	if e.failAt == len(e.statements) {
+		return domain.ExecResult{}, e.err
+	}
+	return domain.ExecResult{Statement: statement, RowsAffected: 1}, nil
+}
+
 type testMetadata struct {
 	domain.MetadataBrowser
 	schema domain.TableSchema
@@ -296,6 +311,89 @@ func TestImportFileDryRunAndApply(t *testing.T) {
 	}
 }
 
+func TestImportFileSQLProgress(t *testing.T) {
+	ctx := context.Background()
+	a, conn := newM5App(t)
+	exec := &recordingQueryExecutor{}
+	a.sessions[conn.ID] = &testSession{caps: editCaps(), query: exec}
+	path := filepath.Join(t.TempDir(), "script.sql")
+	script := "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES ('" +
+		strings.Repeat("x", maxImportProgressSQLBytes+40) + "');\n"
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var progresses []ImportProgress
+	out, err := a.ImportFile(ctx, conn.Name, domain.ObjectRef{Database: "db"}, path, ImportOptions{
+		JobID: "job-1",
+		OnProgress: func(p ImportProgress) {
+			progresses = append(progresses, p)
+		},
+	})
+	if err != nil || out.Result.Applied != 2 || len(exec.statements) != 2 {
+		t.Fatalf("SQL 导入失败: %+v / %v", out, err)
+	}
+	wantStages := []ImportProgressStage{
+		ImportProgressStarted, ImportProgressExecuting,
+		ImportProgressExecuting, ImportProgressSucceeded,
+	}
+	if len(progresses) != len(wantStages) {
+		t.Fatalf("进度事件数量错误: got %d, want %d", len(progresses), len(wantStages))
+	}
+	for i, want := range wantStages {
+		if progresses[i].Stage != want {
+			t.Fatalf("第 %d 个事件阶段错误: got %s, want %s", i, progresses[i].Stage, want)
+		}
+		if progresses[i].JobID != "job-1" || progresses[i].Conn != conn.Name || progresses[i].File != "script.sql" {
+			t.Fatalf("第 %d 个事件缺少关联信息: %+v", i, progresses[i])
+		}
+		if progresses[i].Total != 2 {
+			t.Fatalf("第 %d 个事件总数错误: %+v", i, progresses[i])
+		}
+	}
+	if first := progresses[1]; first.Index != 1 || first.Applied != 0 || first.SQL != "INSERT INTO t VALUES (1)" || first.Truncated {
+		t.Fatalf("首条执行事件错误: %+v", first)
+	}
+	if second := progresses[2]; second.Index != 2 || second.Applied != 1 || !second.Truncated {
+		t.Fatalf("第二条执行事件错误: %+v", second)
+	}
+	if !strings.HasSuffix(progresses[2].SQL, "…") || len([]rune(progresses[2].SQL)) != maxImportProgressSQLBytes+1 {
+		t.Fatalf("SQL 摘要截断错误: %q", progresses[2].SQL)
+	}
+	if last := progresses[3]; last.Index != 2 || last.Applied != 2 || last.SQL != "" {
+		t.Fatalf("完成事件错误: %+v", last)
+	}
+
+	progressCount := 0
+	dry, err := a.ImportFile(ctx, conn.Name, domain.ObjectRef{Database: "db"}, path, ImportOptions{
+		DryRun:     true,
+		OnProgress: func(ImportProgress) { progressCount++ },
+	})
+	if err != nil || len(dry.Preview) != 2 || progressCount != 0 {
+		t.Fatalf("预览不应上报执行进度: %+v / %v / %d", dry, err, progressCount)
+	}
+
+	failingApp, failingConn := newM5App(t)
+	failExec := &recordingQueryExecutor{failAt: 2, err: fmt.Errorf("boom")}
+	failingApp.sessions[failingConn.ID] = &testSession{caps: editCaps(), query: failExec}
+	var failed []ImportProgress
+	_, err = failingApp.ImportFile(ctx, failingConn.Name, domain.ObjectRef{Database: "db"}, path, ImportOptions{
+		JobID: "job-2",
+		OnProgress: func(p ImportProgress) {
+			failed = append(failed, p)
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "第 2 条语句执行失败") {
+		t.Fatalf("预期第二条语句失败，得到 %v", err)
+	}
+	if len(failed) != 4 || failed[3].Stage != ImportProgressFailed || failed[3].Index != 2 || failed[3].Applied != 1 {
+		t.Fatalf("失败事件错误: %+v", failed)
+	}
+	if !strings.Contains(failed[3].Error, "第 2 条语句执行失败") || !strings.Contains(failed[3].SQL, "INSERT INTO t VALUES") {
+		t.Fatalf("失败事件缺少错误或 SQL 摘要: %+v", failed[3])
+	}
+}
+
 func TestHistoryFavoritesAndPreferences(t *testing.T) {
 	a, _ := newM5App(t)
 	saved, err := a.SaveSavedQuery(config.SavedQuery{Name: "daily", Text: "SELECT 1", Connection: "test"})
@@ -441,6 +539,101 @@ func TestDeleteFolderRenamesConflictingFavorite(t *testing.T) {
 		if !names[want] {
 			t.Fatalf("缺少重命名后的收藏 %q: %+v", want, list)
 		}
+	}
+}
+
+type exportMetadata struct{ domain.MetadataBrowser }
+
+func (exportMetadata) ListObjects(context.Context, string, string) ([]domain.ObjectInfo, error) {
+	return []domain.ObjectInfo{
+		{Name: "users", Type: domain.ObjectTable},
+		{Name: "orders", Type: domain.ObjectTable},
+	}, nil
+}
+
+type exportSchema struct{ domain.SchemaEditor }
+
+func (exportSchema) DropObjectScript(_ context.Context, ref domain.ObjectRef) (domain.Script, error) {
+	return domain.Script{Statements: []string{`DROP TABLE IF EXISTS "` + ref.Name + `"`}}, nil
+}
+
+func (exportSchema) ShowCreate(_ context.Context, ref domain.ObjectRef) (string, error) {
+	return `CREATE TABLE "` + ref.Name + `" (id INT)`, nil
+}
+
+func TestExportDatabaseStructureIncludesDrop(t *testing.T) {
+	a, conn := newM5App(t)
+	a.sessions[conn.ID] = &testSession{meta: exportMetadata{}, schema: exportSchema{}}
+
+	sql, err := a.ExportDatabase(context.Background(), conn.Name, "db", true, false, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usersDrop := strings.Index(sql, `DROP TABLE IF EXISTS "users";`)
+	usersCreate := strings.Index(sql, `CREATE TABLE "users"`)
+	ordersDrop := strings.Index(sql, `DROP TABLE IF EXISTS "orders";`)
+	ordersCreate := strings.Index(sql, `CREATE TABLE "orders"`)
+	if usersDrop < 0 || usersCreate < 0 || usersDrop > usersCreate {
+		t.Fatalf("users 应先 DROP 再 CREATE: %s", sql)
+	}
+	if ordersDrop < 0 || ordersCreate < 0 || ordersDrop > ordersCreate {
+		t.Fatalf("orders 应先 DROP 再 CREATE: %s", sql)
+	}
+	// DROP 不应集中在所有 CREATE 之前，而应紧跟各自表的 CREATE。
+	if usersCreate > ordersDrop {
+		t.Fatalf("DROP 语句不应集中输出: %s", sql)
+	}
+
+	if _, err := a.ExportDatabase(context.Background(), conn.Name, "db", false, false, 10); err == nil || !domain.IsCode(err, domain.CodeValidation) {
+		t.Fatalf("未选择导出内容应被拒绝: %v", err)
+	}
+}
+
+func TestSaveExportFile(t *testing.T) {
+	a, _ := newM5App(t)
+	path := filepath.Join(t.TempDir(), "nested", "export.sql")
+	if err := a.SaveExportFile(path, "SELECT 1;\n"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != "SELECT 1;\n" {
+		t.Fatalf("导出文件写入失败: %q / %v", b, err)
+	}
+}
+
+func TestBITHelpers(t *testing.T) {
+	if got := domain.FormatBIT([]byte{0x01, 0x00}); got != "256" {
+		t.Fatalf("FormatBIT = %q, want 256", got)
+	}
+	for input, want := range map[string]uint64{"5": 5, "0xff": 255, "0b101": 5} {
+		got, err := domain.ParseBIT(input)
+		if err != nil || got != want {
+			t.Fatalf("ParseBIT(%q) = %d, %v; want %d", input, got, err, want)
+		}
+	}
+	if _, err := domain.ParseBIT("0b102"); !domain.IsCode(err, domain.CodeValidation) {
+		t.Fatalf("非法 BIT 文本应被拒绝: %v", err)
+	}
+}
+
+func TestNormalizeMySQLBITValues(t *testing.T) {
+	a, conn := newM5App(t)
+	a.sessions[conn.ID] = &testSession{meta: &testMetadata{schema: domain.TableSchema{
+		Columns: []domain.ColumnInfo{{Name: "flags", DataType: "BIT"}},
+	}}}
+	bin, hexText := "0b101", "0xff"
+	rows := []map[string]*string{{"flags": &bin}, {"flags": &hexText}, {"flags": nil}}
+	if err := a.normalizeMySQLBITValues(context.Background(), conn.Name, domain.ObjectRef{Name: "t"}, rows); err != nil {
+		t.Fatal(err)
+	}
+	if got := *rows[0]["flags"]; got != "5" {
+		t.Fatalf("二进制 BIT 文本未归一: %q", got)
+	}
+	if got := *rows[1]["flags"]; got != "255" {
+		t.Fatalf("十六进制 BIT 文本未归一: %q", got)
+	}
+	if rows[2]["flags"] != nil {
+		t.Fatal("NULL 应保持为 NULL")
 	}
 }
 

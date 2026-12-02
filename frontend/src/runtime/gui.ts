@@ -2,7 +2,9 @@
 // 仅在 `npm run build` / `npm run dev` (--mode gui) 时被打进产物。
 import { Dialogs, Events } from "@wailsio/runtime";
 import { raw as wailsRaw } from "../api/bridge";
-import type { AuthUser, PickedFile, RawBridge, RuntimeMode } from "./types";
+import type { AuthUser, ImportProgressHandler, PickedFile, RawBridge, RuntimeMode } from "./types";
+
+export type { ImportProgressHandler } from "./types";
 
 export const runtimeMode: RuntimeMode = "gui";
 export const raw: RawBridge = wailsRaw;
@@ -14,6 +16,14 @@ export async function checkForUpdates(): Promise<void> {
   await Events.Emit(checkUpdatesEvent, null);
 }
 
+/** 订阅后端导入进度事件；返回取消订阅函数。 */
+export function onImportProgress(handler: ImportProgressHandler): () => void {
+  return Events.On("import:progress", (event: any) => {
+    const payload = Array.isArray(event?.data) ? event.data[0] : event?.data;
+    if (payload) handler(payload as Parameters<ImportProgressHandler>[0]);
+  });
+}
+
 // 本地 GUI 由操作系统会话管理，不存在 Web 账号概念。
 export async function currentUser(): Promise<AuthUser | null> {
   return null;
@@ -21,6 +31,24 @@ export async function currentUser(): Promise<AuthUser | null> {
 
 export async function logout(): Promise<void> {
   return;
+}
+
+/** GUI 本地模式选择导出目录；取消返回 null。 */
+export async function pickExportDirectory(): Promise<string | null> {
+  try {
+    const result = await Dialogs.OpenFile({
+      Title: "选择导出目录",
+      ButtonText: "选择目录",
+      CanChooseDirectories: true,
+      CanChooseFiles: false,
+      CanCreateDirectories: true,
+    });
+    if (!result) return null;
+    const dir = (Array.isArray(result) ? result[0] : result) || "";
+    return dir || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function pickImportFile(): Promise<PickedFile | null> {

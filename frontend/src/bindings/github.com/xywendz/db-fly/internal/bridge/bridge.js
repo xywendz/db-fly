@@ -134,7 +134,7 @@ export function ExplainQuery(req) {
 }
 
 /**
- * ExportDatabase 生成整个数据库的 SQL 导出脚本（建表语句 + 数据 INSERT）。
+ * ExportDatabase 生成整个数据库的 SQL 导出脚本（DROP + 建表语句 + 数据 INSERT）。
  * @param {string} conn
  * @param {string} database
  * @param {boolean} structure
@@ -392,6 +392,16 @@ export function RenameSavedFolder(oldName, newName) {
  */
 export function SaveConnection(c, password, replacePassword) {
     return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SaveConnection", c, password, replacePassword);
+}
+
+/**
+ * SaveExportFile 把导出内容写入 GUI 用户选择的本地目录；Web 模式不开放此接口。
+ * @param {string} path
+ * @param {string} content
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function SaveExportFile(path, content) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SaveExportFile", path, content);
 }
 
 /**

@@ -307,6 +307,10 @@ func TestRPCDispatchWithSession(t *testing.T) {
 	if rec := postRPC(t, h, cookie, "NotAMethod", `[]`); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown method = %d", rec.Code)
 	}
+	// 写本地文件的接口只对 GUI 开放，Web 模式不能写服务端任意路径。
+	if rec := postRPC(t, h, cookie, "SaveExportFile", `["/tmp/db-fly.sql",""]`); rec.Code != http.StatusNotFound {
+		t.Fatalf("SaveExportFile must stay GUI-only: %d", rec.Code)
+	}
 	if rec := postRPC(t, h, cookie, "ListDatabases", `[123]`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad argument = %d %s", rec.Code, rec.Body.String())
 	}

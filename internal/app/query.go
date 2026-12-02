@@ -116,8 +116,17 @@ func (a *App) executeOne(ctx context.Context, conn string, q domain.Query, sink 
 	defer cancel()
 
 	start := time.Now()
-	rs, rsErr := sess.Query().Execute(execCtx, q)
+	query := sess.Query()
+	rs, rsErr := query.Execute(execCtx, q)
 	outcome, err := consumeResult(sink, rs, rsErr, q, start)
+	// 表数据浏览时 best-effort 补充过滤后的总行数；计数失败不影响主查询。
+	if err == nil && strings.TrimSpace(q.Text) == "" && q.Ref.Name != "" {
+		if counter, ok := query.(domain.RowCounter); ok {
+			if total, countErr := counter.Count(execCtx, q); countErr == nil {
+				outcome.Summary.TotalRows = total
+			}
+		}
+	}
 	// 历史记录实际执行的语句：自定义 SQL 用输入，浏览表数据时向模块索取生成的语句。
 	text := statementText(sess, q)
 	a.Audit.Log(audit.Entry{
@@ -240,6 +249,7 @@ func mergeOutcomes(outcomes []domain.QueryOutcome) domain.QueryOutcome {
 	for _, out := range outcomes {
 		merged.Pages = append(merged.Pages, out.Pages...)
 		merged.Summary.Rows += out.Summary.Rows
+		merged.Summary.TotalRows += out.Summary.TotalRows
 		merged.Summary.Affected += out.Summary.Affected
 		merged.Summary.DurationMs += out.Summary.DurationMs
 		merged.Summary.Truncated = merged.Summary.Truncated || out.Summary.Truncated

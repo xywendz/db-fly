@@ -5,6 +5,8 @@ package domain
 import (
 	"encoding/hex"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -465,6 +467,43 @@ func NewBinaryCell(b []byte) Cell {
 	return Cell{Kind: ValueBinary, Binary: b, Text: hexPreview(b)}
 }
 
+func NewNumberCell(s string) Cell { return Cell{Kind: ValueNumber, Text: s} }
+
+// IsBITType 判断列类型是否为 MySQL BIT（元数据可能写作 BIT 或 BIT(n)）。
+func IsBITType(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	return upper == "BIT" || strings.HasPrefix(upper, "BIT(")
+}
+
+// FormatBIT 把 MySQL 驱动返回的大端 BIT 字节解析为十进制数字文本。
+func FormatBIT(b []byte) string {
+	var v uint64
+	for _, x := range b {
+		v = (v << 8) | uint64(x)
+	}
+	return strconv.FormatUint(v, 10)
+}
+
+// ParseBIT 把导入/编辑输入的十进制、0x 十六进制或 0b 二进制文本解析为 uint64。
+func ParseBIT(s string) (uint64, error) {
+	text := strings.TrimSpace(s)
+	if text == "" {
+		return 0, NewError(CodeValidation, "bit", "BIT 值不能为空")
+	}
+	base := 10
+	lower := strings.ToLower(text)
+	if strings.HasPrefix(lower, "0x") {
+		base, text = 16, text[2:]
+	} else if strings.HasPrefix(lower, "0b") {
+		base, text = 2, text[2:]
+	}
+	v, err := strconv.ParseUint(text, base, 64)
+	if err != nil {
+		return 0, NewError(CodeValidation, "bit", "BIT 值 %q 无效（仅支持十进制、0x 十六进制或 0b 二进制，且不超过 64 位）", s)
+	}
+	return v, nil
+}
+
 // Display 返回适合直接渲染的短文本。
 func (c Cell) Display() string {
 	if c.Null {
@@ -490,12 +529,14 @@ type ServerMessage struct {
 
 // QuerySummary 是一次查询执行的汇总信息。
 type QuerySummary struct {
-	Rows       int64           `json:"rows"`
-	Affected   int64           `json:"affected"`
-	DurationMs int64           `json:"duration_ms"`
-	Pages      int             `json:"pages"`
-	Truncated  bool            `json:"truncated,omitempty"`
-	Messages   []ServerMessage `json:"messages,omitempty"`
+	Rows       int64 `json:"rows"`
+	Affected   int64 `json:"affected"`
+	DurationMs int64 `json:"duration_ms"`
+	Pages      int   `json:"pages"`
+	// TotalRows 是过滤后的总行数，不受 Offset / MaxRows 影响。
+	TotalRows int64           `json:"total_rows,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+	Messages  []ServerMessage `json:"messages,omitempty"`
 }
 
 // ResultPage 对应一个结果集（T-SQL 批与存储过程可能有多个）。

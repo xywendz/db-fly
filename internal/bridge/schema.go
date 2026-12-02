@@ -57,7 +57,15 @@ func (b *Bridge) PreviewCopyTable(conn string, req domain.CopyTableRequest) (dom
 	return b.app.PreviewCopyTable(b.ctx(), conn, req)
 }
 
-// ExportDatabase 生成整个数据库的 SQL 导出脚本（建表语句 + 数据 INSERT）。
+// ExportDatabase 生成整个数据库的 SQL 导出脚本（DROP + 建表语句 + 数据 INSERT）。
 func (b *Bridge) ExportDatabase(conn, database string, structure, data bool, maxRows int) (string, error) {
 	return b.app.ExportDatabase(b.ctx(), conn, database, structure, data, maxRows)
+}
+
+// SaveExportFile 把导出内容写入 GUI 用户选择的本地目录；Web 模式不开放此接口。
+func (b *Bridge) SaveExportFile(path, content string) (bool, error) {
+	if err := b.app.SaveExportFile(path, content); err != nil {
+		return false, err
+	}
+	return true, nil
 }

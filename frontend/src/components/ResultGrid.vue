@@ -405,7 +405,7 @@ defineExpose({ copyText, asText });
         <span v-if="showMutationPanel" class="mutation-count">影响 {{ affected }} 行 · 耗时 {{ outcome?.summary?.duration_ms ?? 0 }} ms</span>
         <span v-if="outcome?.summary?.truncated" class="badge badge-warn">结果已截断</span>
         <span class="grow"></span>
-        <span v-if="editable" class="faint">双击单元格编辑 · 输入 NULL 表示空值</span>
+
       </div>
       <div v-for="(m, i) in outcome?.summary?.messages || []" :key="i" class="grid-msg" :class="m.level === 'error' ? 'alert-error' : ''">
         [{{ m.level }}] {{ m.text }}

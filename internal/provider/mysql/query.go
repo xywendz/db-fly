@@ -119,9 +119,39 @@ func (e *queryExecutor) RenderStatement(q domain.Query) (string, error) {
 	return prepareStatement(q)
 }
 
+// Count 实现 domain.RowCounter：统计表数据浏览过滤后的总行数。
+func (e *queryExecutor) Count(ctx context.Context, q domain.Query) (int64, error) {
+	stmt, err := sqlkit.BuildCount(selectDialect(), q)
+	if err != nil {
+		return 0, err
+	}
+	conn, err := e.acquire(ctx, q.Database)
+	if err != nil {
+		return 0, err
+	}
+	if conn != nil {
+		defer conn.Close()
+	}
+
+	var total int64
+	if conn != nil {
+		err = conn.QueryRowContext(ctx, stmt).Scan(&total)
+	} else {
+		err = e.db.QueryRowContext(ctx, stmt).Scan(&total)
+	}
+	if err != nil {
+		return 0, mapQueryError(err)
+	}
+	return total, nil
+}
+
 // prepareStatement 生成表数据浏览语句（支持 filter / sort），或原样返回自定义 SQL。
 func prepareStatement(q domain.Query) (string, error) {
-	return sqlkit.BuildPreview(sqlkit.SelectDialect{
+	return sqlkit.BuildPreview(selectDialect(), q)
+}
+
+func selectDialect() sqlkit.SelectDialect {
+	return sqlkit.SelectDialect{
 		Quoter: sqlkit.MySQLQuoter,
 		Qualified: func(ref domain.ObjectRef) (string, error) {
 			return quoteQualified(ref.Database, ref.Name)
@@ -132,5 +162,5 @@ func prepareStatement(q domain.Query) (string, error) {
 			}
 			return fmt.Sprintf(" LIMIT %d", limit)
 		},
-	}, q)
+	}
 }

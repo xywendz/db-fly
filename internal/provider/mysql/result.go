@@ -71,7 +71,11 @@ func (rs *resultSet) Next() bool {
 			row[i] = domain.NewNullCell()
 			continue
 		}
-		if rs.binary[i] {
+		if domain.IsBITType(rs.cols[i].Type) {
+			// MySQL BIT 驱动返回大端原始字节，按数字展示，避免 0x 预览串
+			// 在查看/编辑、导入、导出之间反复传递。
+			row[i] = domain.NewNumberCell(domain.FormatBIT(*p))
+		} else if rs.binary[i] {
 			row[i] = domain.NewBinaryCell(append([]byte(nil), (*p)...))
 		} else {
 			row[i] = domain.NewTextCell(string(*p))

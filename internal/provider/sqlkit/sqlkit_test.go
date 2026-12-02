@@ -182,6 +182,62 @@ func TestBuildPreviewRejectsFilterWithCustomSQL(t *testing.T) {
 	}
 }
 
+func TestBuildCount(t *testing.T) {
+	dialect := SelectDialect{
+		Quoter: MySQLQuoter,
+		Qualified: func(r domain.ObjectRef) (string, error) {
+			return MySQLQuoter.Qualified(r.Database, r.Name)
+		},
+		LimitSuffix: func(n, offset int) string { return " LIMIT " + strconv.Itoa(n) },
+	}
+	ref := domain.ObjectRef{Database: "app", Name: "users"}
+
+	cases := []struct {
+		name string
+		q    domain.Query
+		want string
+	}{
+		{
+			name: "filter without conditions",
+			q: domain.Query{
+				Ref: ref, Text: "SELECT 1 FROM ignored", Filter: "age > 18",
+				Sort: "id DESC", OrderTerms: []domain.SortTerm{{Column: "name"}},
+				MaxRows: 25, Offset: 100,
+			},
+			want: "SELECT COUNT(*) FROM `app`.`users` WHERE age > 18",
+		},
+		{
+			name: "structured conditions",
+			q: domain.Query{
+				Ref: ref, Filter: "ignored = 1",
+				Conditions: []domain.FilterCondition{
+					{Column: "status", Operator: "=", Value: "A"},
+					{Column: "age", Operator: ">", Value: "18", Join: "AND"},
+				},
+				Sort: "id DESC", MaxRows: 10, Offset: 5,
+			},
+			want: "SELECT COUNT(*) FROM `app`.`users` WHERE `status` = 'A' AND `age` > '18'",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := BuildCount(dialect, tc.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("计数语句错误:\n got: %s\nwant: %s", got, tc.want)
+			}
+			upper := strings.ToUpper(got)
+			for _, kw := range []string{"LIMIT", "OFFSET", "ORDER BY", "IGNORED"} {
+				if strings.Contains(upper, kw) {
+					t.Fatalf("计数语句不应包含 %s: %s", kw, got)
+				}
+			}
+		})
+	}
+}
+
 func TestColumnDefinition(t *testing.T) {
 	def, err := ColumnDefinition(ColumnConfig{
 		Quoter: ANSIQuoter, Op: "test",

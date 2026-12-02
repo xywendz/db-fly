@@ -301,3 +301,45 @@ func BuildPreview(d SelectDialect, query domain.Query) (string, error) {
 	}
 	return b.String(), nil
 }
+
+// BuildCount 生成表数据浏览在过滤条件下的总行数统计语句。
+// 仅使用 Ref 与过滤条件，忽略排序、分页及自定义 SQL；结果不受 Offset / MaxRows 影响。
+func BuildCount(d SelectDialect, q domain.Query) (string, error) {
+	if q.Language != "" && q.Language != domain.LangSQL {
+		return "", domain.NewError(domain.CodeUnsupported, "sqlkit.query",
+			"该模块只支持 SQL，收到 %q", q.Language)
+	}
+	if q.Ref.Name == "" {
+		return "", domain.NewError(domain.CodeValidation, "sqlkit.query", "查询内容不能为空")
+	}
+	if d.Qualified == nil {
+		return "", domain.NewError(domain.CodeValidation, "sqlkit.query", "未配置限定名生成器")
+	}
+	qualified, err := d.Qualified(q.Ref)
+	if err != nil {
+		return "", err
+	}
+	if d.Quoter.Open == "" || d.Quoter.Close == "" {
+		d.Quoter = ANSIQuoter
+	}
+	fs, err := ParseFilterSort(q.Filter, q.Sort, d.Quoter)
+	if err != nil {
+		return "", err
+	}
+	if len(q.Conditions) > 0 {
+		where, err := BuildConditions(q.Conditions, d.Quoter)
+		if err != nil {
+			return "", err
+		}
+		fs.Where = where
+	}
+
+	var b strings.Builder
+	b.WriteString("SELECT COUNT(*) FROM ")
+	b.WriteString(qualified)
+	if fs.Where != "" {
+		b.WriteString(" WHERE ")
+		b.WriteString(fs.Where)
+	}
+	return b.String(), nil
+}

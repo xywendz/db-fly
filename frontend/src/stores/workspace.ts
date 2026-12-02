@@ -550,7 +550,7 @@ export const useWorkspace = defineStore("workspace", () => {
   }
 
   /** 导入引导页签。 */
-  function openImportTab(conn: string, database: string, table = "", format = "csv") {
+  function openImportTab(conn: string, database: string, table = "", format = "sql") {
     const existing = tabs.value.find(
       (t) => t.type === "import" && t.conn === conn && t.database === database && t.table === table,
     );

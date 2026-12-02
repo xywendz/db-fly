@@ -42,6 +42,8 @@ type ImportRequest struct {
 	BatchSize   int              `json:"batch_size"`
 	Transaction bool             `json:"transaction"`
 	DryRun      bool             `json:"dry_run"`
+	// JobID 由前端生成，用于把进度事件关联到当前导入任务。
+	JobID string `json:"job_id"`
 }
 
 // AppInfo 描述运行时信息，供「关于 / 设置」页展示。

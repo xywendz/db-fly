@@ -27,14 +27,14 @@ func TestMergeOutcomes(t *testing.T) {
 		{
 			Pages: []domain.ResultPage{makePage(1, 2)},
 			Summary: domain.QuerySummary{
-				Rows: 2, Affected: 1, DurationMs: 10, Truncated: true,
+				Rows: 2, TotalRows: 9, Affected: 1, DurationMs: 10, Truncated: true,
 				Messages: []domain.ServerMessage{{Level: "info", Text: "one"}},
 			},
 		},
 		{
 			Pages: []domain.ResultPage{makePage(2, 1), makePage(1, 3)},
 			Summary: domain.QuerySummary{
-				Rows: 4, Affected: 2, DurationMs: 20,
+				Rows: 4, TotalRows: 13, Affected: 2, DurationMs: 20,
 				Messages: []domain.ServerMessage{{Level: "warn", Text: "two"}},
 			},
 		},
@@ -42,7 +42,8 @@ func TestMergeOutcomes(t *testing.T) {
 	if len(out.Pages) != 3 || out.Summary.Pages != 3 {
 		t.Fatalf("结果集合并错误: %d 页 / summary=%+v", len(out.Pages), out.Summary)
 	}
-	if out.Summary.Rows != 6 || out.Summary.Affected != 3 || out.Summary.DurationMs != 30 {
+	if out.Summary.Rows != 6 || out.Summary.TotalRows != 22 ||
+		out.Summary.Affected != 3 || out.Summary.DurationMs != 30 {
 		t.Errorf("汇总信息合并错误: %+v", out.Summary)
 	}
 	if !out.Summary.Truncated {

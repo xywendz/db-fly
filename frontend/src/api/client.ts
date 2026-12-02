@@ -26,7 +26,7 @@ import type {
 } from "@/types/domain";
 // @/runtime 在编译期由 Vite alias 指向 GUI 或 Web 实现；
 // 43 个业务门面与 UI 组件在两种模式下完全一致。
-import { raw } from "@/runtime";
+import { onImportProgress as runtimeOnImportProgress, raw, type ImportProgressHandler } from "@/runtime";
 
 // 统一的错误类型，便于 UI 区分展示。
 export class DbError extends Error {
@@ -73,7 +73,7 @@ function normalizeOutcome(res: QueryOutcome | null | undefined): QueryOutcome {
   }));
   return {
     pages,
-    summary: res?.summary ?? { rows: 0, affected: 0, duration_ms: 0, pages: 0 },
+    summary: res?.summary ?? { rows: 0, affected: 0, duration_ms: 0, pages: 0, total_rows: 0 },
   };
 }
 
@@ -149,9 +149,23 @@ export const tableKeyColumns = (conn: string, ref: ObjectRef) =>
   call<string[]>(raw.TableKeyColumns(conn, ref));
 
 // ===== 导入 =====
+/** 订阅导入进度事件；GUI/Web 由运行时层适配为 Wails 事件或 SSE。 */
+export const onImportProgress = (handler: ImportProgressHandler) => runtimeOnImportProgress(handler);
+
+/** 生成一次导入任务的关联 ID，避免多标签页/连续导入的事件串扰。 */
+export function newImportJobID(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export const importFile = (req: ImportRequest) => call<ImportOutcomeDTO>(raw.ImportFile(req));
 export const exportDatabase = (conn: string, db: string, structure: boolean, data: boolean, maxRows: number) =>
   call<string>(raw.ExportDatabase(conn, db, structure, data, maxRows));
+/** 仅在 GUI 模式可用：把导出内容写入用户选择的本地目录。 */
+export const saveExportFile = (path: string, content: string) =>
+  call<boolean>(raw.SaveExportFile(path, content), false);
 
 // ===== 历史 / 收藏 / 信息 =====
 export const info = () => call<AppInfo>(raw.Info(), false);

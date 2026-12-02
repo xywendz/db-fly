@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { useWorkspace, type Tab } from "@/stores/workspace";
 import * as api from "@/api/client";
-import type { ImportOutcomeDTO } from "@/types/domain";
+import type { ImportOutcomeDTO, ImportProgressEvent } from "@/types/domain";
 import Icon from "./ui/Icon.vue";
 import EmptyState from "./ui/EmptyState.vue";
 import { pickImportFile, runtimeMode } from "@/runtime";
@@ -25,7 +25,7 @@ const dbName = ref(props.tab.database ?? "");
 const tableName = ref(props.tab.table ?? "");
 const path = ref("");
 const pickedName = ref("");
-const format = ref(props.tab.format || "csv");
+const format = ref(props.tab.format || "sql");
 const sheet = ref("");
 // 连接类型感知：关系型支持全部格式；文档/键值库没有 SQL 概念，导入不提供 SQL 脚本。
 const kind = computed(() => store.connections.find((c) => c.name === connName.value)?.kind ?? "");
@@ -33,7 +33,11 @@ const isES = computed(() => kind.value === "elasticsearch");
 const isRelational = computed(() => !["mongodb", "redis", "elasticsearch"].includes(kind.value));
 const importFormats = computed(() => (isRelational.value ? FORMATS : FORMATS.filter((f) => f.value !== "sql")));
 // 切换到非关系型连接时，若之前选了 SQL 格式则回退到 CSV，避免无效选择。
-watch(connName, () => { if (!isRelational.value && format.value === "sql") format.value = "csv"; });
+// 同时在当前连接下预加载全部数据库，供目标数据库下拉框选择。
+watch(connName, () => {
+  if (!isRelational.value && format.value === "sql") format.value = "csv";
+  if (connName.value) store.loadDatabases(connName.value).catch(() => {});
+}, { immediate: true });
 const hasHeader = ref(true);
 const batchSize = ref(500);
 const transaction = ref(true);
@@ -41,8 +45,27 @@ const dryRun = ref(true);
 const busy = ref(false);
 const result = ref<ImportOutcomeDTO | null>(null);
 const error = ref("");
+const importProgress = ref<ImportProgressEvent | null>(null);
+let unsubscribeProgress: (() => void) | null = null;
+
+const progressLabel = computed(() => {
+  const p = importProgress.value;
+  if (!p) return "正在执行导入sql语句，请勿重复操作…";
+  if (p.stage === "started") return `正在准备导入 · 共 ${p.total} 条语句`;
+  if (p.stage === "executing") {
+    return `正在执行第 ${p.index} / ${p.total} 条 · 已成功 ${p.applied} 条`;
+  }
+  if (p.stage === "succeeded") return `导入完成 · 共 ${p.total} 条语句`;
+  return `导入失败于第 ${p.index} / ${p.total} 条`;
+});
 
 const databases = computed(() => store.dbCache[connName.value] || []);
+// 保留页签带入的库名，避免缓存尚未加载时下拉框显示为空。
+const databaseNames = computed(() => {
+  const names = databases.value.map((d) => d.name);
+  if (dbName.value && !names.includes(dbName.value)) names.unshift(dbName.value);
+  return names;
+});
 const tables = computed(() =>
   dbName.value ? store.objectsCache[store.cacheKey(connName.value, dbName.value)] || [] : [],
 );
@@ -90,11 +113,21 @@ function goto(n: number) { if (n <= step.value) { step.value = n; error.value = 
 // dry=true 进入「预览」模式（只生成预览，不写库）；dry=false 执行「导入数据」（真实写入）。
 async function run(dry: boolean) {
   error.value = "";
+  importProgress.value = null;
+  unsubscribeProgress?.();
+  unsubscribeProgress = null;
   if (!path.value.trim()) { error.value = "请先选择要导入的文件"; step.value = 2; return; }
   dryRun.value = dry;
+  const jobID = api.newImportJobID();
   busy.value = true;
   result.value = null;
   step.value = 4;
+  if (!dry) {
+    unsubscribeProgress = api.onImportProgress((p) => {
+      if (p.job_id !== jobID) return;
+      importProgress.value = p;
+    });
+  }
   try {
     result.value = await api.importFile({
       conn: connName.value,
@@ -106,12 +139,16 @@ async function run(dry: boolean) {
       batch_size: batchSize.value,
       transaction: transaction.value,
       dry_run: dry,
+      job_id: jobID,
     });
     store.setStatus(dry ? "导入预览完成" : `导入完成 · ${result.value.applied} 行`, "ok");
   } catch (e: any) {
     error.value = e?.message ?? String(e);
     store.setStatus(`导入失败：${error.value}`, "error");
   } finally {
+    unsubscribeProgress?.();
+    unsubscribeProgress = null;
+    importProgress.value = null;
     busy.value = false;
   }
 }
@@ -144,7 +181,7 @@ function restart() {
         :key="s"
         class="step"
         :class="{ active: step === i + 1, done: step > i + 1 }"
-        :disabled="i + 1 > step"
+        :disabled="i + 1 > step || busy"
         @click="goto(i + 1)"
       >
         <span class="step-no">{{ step > i + 1 ? "✓" : i + 1 }}</span>
@@ -167,8 +204,10 @@ function restart() {
             </div>
             <div class="field">
               <label class="field-label">目标数据库<span v-if="format !== 'sql'" class="req"> *</span></label>
-              <input v-model="dbName" list="import-db" placeholder="数据库名（SQL 可留空）" />
-              <datalist id="import-db"><option v-for="d in databases" :key="d.name" :value="d.name"></option></datalist>
+              <select v-model="dbName">
+                <option value="">{{ format === 'sql' ? '数据库（SQL 可留空）' : '请选择数据库' }}</option>
+                <option v-for="name in databaseNames" :key="name" :value="name">{{ name }}</option>
+              </select>
             </div>
             <div class="field">
               <label class="field-label">{{ isRelational ? '目标表' : isES ? '目标索引' : '目标集合' }}<span v-if="format !== 'sql'" class="req"> *</span></label>
@@ -252,7 +291,11 @@ function restart() {
       </template>
 
       <template v-else>
-        <div v-if="busy" class="empty"><span class="spinner" style="width: 22px; height: 22px"></span><p>正在解析并导入，请勿重复操作…</p></div>
+        <div v-if="busy" class="col" style="gap: 8px; width: 100%">
+          <div class="empty"><span class="spinner" style="width: 22px; height: 22px"></span><p>{{ progressLabel }}</p></div>
+          <pre v-if="importProgress?.sql" class="code import-progress-sql">{{ importProgress.sql }}</pre>
+          <span v-if="importProgress?.truncated" class="faint" style="font-size: 10px">SQL 摘要已截断，完整语句可在导入历史中查看</span>
+        </div>
         <template v-else>
           <EmptyState
             v-if="!result"
@@ -260,7 +303,7 @@ function restart() {
             :icon="error ? 'alert' : 'upload'"
             :title="error ? '导入未完成' : '准备就绪'"
             :description="error
-              ? '导入过程中出现错误，请查看下方提示，修正后返回修改步骤重试。'
+              ? '导入过程中出现错误，请查看下方提示，修正后从第 3 步重新导入。'
               : '点击「预览」核对将要写入的内容，确认无误后点「导入数据」真实写入。'"
           />
           <div v-else class="card">
@@ -285,11 +328,6 @@ function restart() {
                 <span class="badge" :class="result.applied ? 'badge-ok' : ''">已应用 {{ result.applied }}</span>
               </div>
               <pre v-if="result.preview?.length" class="code result-preview">{{ result.preview.join("\n") }}</pre>
-              <div class="row" style="gap: 6px">
-                <span class="grow"></span>
-                <button class="btn btn-sm" @click="goto(3)"><Icon name="settings" :size="12" /> 返回修改</button>
-                <button class="btn btn-sm" @click="restart"><Icon name="refresh" :size="12" /> 再导入一次</button>
-              </div>
             </div>
           </div>
         </template>
@@ -311,9 +349,13 @@ function restart() {
       </template>
       <template v-else>
         <span class="grow"></span>
-        <span v-if="result && !error" class="badge badge-ok"><Icon name="check" :size="11" /> {{ dryRun ? "预览完成" : "导入完成" }}</span>
-        <button class="btn" @click="goto(3)"><Icon name="settings" :size="13" /> 返回修改</button>
-        <button class="btn btn-primary" @click="restart"><Icon name="refresh" :size="13" /> 再导入一次</button>
+        <template v-if="busy">
+          <span class="faint" style="font-size: 11px">{{ progressLabel }}</span>
+        </template>
+        <template v-else>
+          <span v-if="result && !error" class="badge badge-ok"><Icon name="check" :size="11" /> {{ dryRun ? "预览完成" : "导入完成" }}</span>
+          <button class="btn btn-primary" @click="restart"><Icon name="check" :size="13" /> 完成</button>
+        </template>
       </template>
     </div>
   </div>
@@ -336,6 +378,7 @@ function restart() {
 .file-picker:hover { border-color: var(--accent); }
 .hidden-file { display: none; }
 .result-preview { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 9px; font-size: 11px; line-height: 1.6; max-height: 220px; overflow: auto; }
+.import-progress-sql { width: 100%; max-height: 120px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 9px; font-size: 11px; line-height: 1.6; text-align: left; white-space: pre-wrap; word-break: break-word; }
 .req { color: var(--danger); margin-left: 2px; }
 .alert code { font-family: var(--mono); font-size: 10px; background: var(--surface-3); padding: 1px 4px; border-radius: 3px; }
 </style>

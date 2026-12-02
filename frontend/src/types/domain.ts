@@ -156,6 +156,8 @@ export interface QuerySummary {
   affected: number;
   duration_ms: number;
   pages: number;
+  /** 当前过滤条件下的总行数；表数据浏览模式下由后端返回。 */
+  total_rows?: number;
   truncated?: boolean;
   messages?: ServerMessage[];
 }
@@ -342,6 +344,7 @@ export interface ImportRequest {
   batch_size?: number;
   transaction?: boolean;
   dry_run?: boolean;
+  job_id?: string;
 }
 
 export interface ImportOutcomeDTO {
@@ -350,6 +353,20 @@ export interface ImportOutcomeDTO {
   statements: number;
   preview?: string[];
   applied: number;
+}
+
+export interface ImportProgressEvent {
+  job_id: string;
+  conn: string;
+  format: string;
+  file?: string;
+  stage: "started" | "executing" | "succeeded" | "failed";
+  index: number;
+  total: number;
+  applied: number;
+  sql?: string;
+  truncated?: boolean;
+  error?: string;
 }
 
 export interface AppInfo {

@@ -41,6 +41,20 @@ func TestSQL(t *testing.T) {
 	}
 }
 
+func TestSQLNumberCell(t *testing.T) {
+	var buf bytes.Buffer
+	page := domain.ResultPage{
+		Columns: []domain.Column{{Name: "flags"}},
+		Rows:    []domain.Row{{domain.NewNumberCell("5")}},
+	}
+	if err := SQL(&buf, "t", page, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); !strings.Contains(got, "VALUES (5);") {
+		t.Fatalf("数值单元格应输出数字字面量: %q", got)
+	}
+}
+
 func TestSQLEmpty(t *testing.T) {
 	var buf bytes.Buffer
 	page := domain.ResultPage{Columns: []domain.Column{{Name: "id"}}}

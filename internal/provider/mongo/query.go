@@ -422,6 +422,29 @@ func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.Res
 	return newMongoResultSet(ctx, cursor)
 }
 
+// Count 实现 domain.RowCounter：表浏览 filter 模式直接统计匹配文档数。
+// pipeline 模式的总行数需要按聚合结果解释，这里返回不支持，由上层 best-effort 忽略。
+func (e *queryExecutor) Count(ctx context.Context, q domain.Query) (int64, error) {
+	spec, err := parseQuerySpec(q)
+	if err != nil {
+		return 0, err
+	}
+	if spec.Pipeline != nil {
+		return 0, domain.NewError(domain.CodeUnsupported, "mongo.count", "聚合管道模式不支持总行数统计")
+	}
+	if spec.Collection == "" {
+		return 0, domain.NewError(domain.CodeValidation, "mongo.count", "未指定集合")
+	}
+	if q.Database == "" {
+		return 0, domain.NewError(domain.CodeValidation, "mongo.count", "未指定数据库")
+	}
+	total, err := e.client.Database(q.Database).Collection(spec.Collection).CountDocuments(ctx, spec.Filter)
+	if err != nil {
+		return 0, mapQueryError(err)
+	}
+	return total, nil
+}
+
 func (e *queryExecutor) Explain(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
 	spec, err := parseQuerySpec(q)
 	if err != nil {

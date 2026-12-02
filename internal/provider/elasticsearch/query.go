@@ -299,6 +299,31 @@ func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.Res
 	return newESResultSet(resp, spec.Index, cols)
 }
 
+// Count 实现 domain.RowCounter：用 size=0 的 _search 读取命中总数，不受分页影响。
+func (e *queryExecutor) Count(ctx context.Context, q domain.Query) (int64, error) {
+	spec, err := parseSearchSpec(q, e.cfg)
+	if err != nil {
+		return 0, err
+	}
+	delete(spec.Body, "from")
+	delete(spec.Body, "sort")
+	spec.Body["size"] = 0
+	spec.Body["track_total_hits"] = true
+	var resp map[string]any
+	if _, err := e.client.jsonCall(ctx, http.MethodPost,
+		"/"+spec.Index+"/_search", spec.Body, &resp); err != nil {
+		return 0, mapQueryError(err)
+	}
+	total := asMap(resp["hits"])["total"]
+	if total == nil {
+		return 0, domain.NewError(domain.CodeQuery, "es.count", "响应缺少 hits.total")
+	}
+	if m := asMap(total); m != nil {
+		return numberFromAny(m["value"]), nil
+	}
+	return numberFromAny(total), nil
+}
+
 // mappingColumns 读取索引 mapping 定义，返回用于结果集列头的有序字段（_id 在前）。
 // 仅对明确的单索引生效；通配 / 多索引等无法映射到单一 mapping 时返回 nil（回退到按文档推断）。
 func (e *queryExecutor) mappingColumns(ctx context.Context, index string) []domain.Column {

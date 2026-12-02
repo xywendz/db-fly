@@ -38,7 +38,30 @@ func (e *queryExecutor) acquire(ctx context.Context, database string) (*sql.Conn
 // RenderStatement 实现 domain.StatementRenderer：生成表数据浏览的 T-SQL（支持 filter / sort），
 // 或原样返回自定义 SQL，供历史与审计记录使用。
 func (e *queryExecutor) RenderStatement(q domain.Query) (string, error) {
-	return sqlkit.BuildPreview(sqlkit.SelectDialect{
+	return sqlkit.BuildPreview(selectDialect(), q)
+}
+
+// Count 实现 domain.RowCounter：统计表数据浏览过滤后的总行数。
+func (e *queryExecutor) Count(ctx context.Context, q domain.Query) (int64, error) {
+	stmt, err := sqlkit.BuildCount(selectDialect(), q)
+	if err != nil {
+		return 0, err
+	}
+	conn, err := e.acquire(ctx, q.Database)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+
+	var total int64
+	if err := conn.QueryRowContext(ctx, stmt).Scan(&total); err != nil {
+		return 0, mapQueryError(err)
+	}
+	return total, nil
+}
+
+func selectDialect() sqlkit.SelectDialect {
+	return sqlkit.SelectDialect{
 		Quoter: sqlkit.TSQLQuoter,
 		Qualified: func(ref domain.ObjectRef) (string, error) {
 			return quoteQualified("", defaultSchema(ref.Schema), ref.Name)
@@ -57,7 +80,7 @@ func (e *queryExecutor) RenderStatement(q domain.Query) (string, error) {
 			}
 			return ""
 		},
-	}, q)
+	}
 }
 
 func (e *queryExecutor) Execute(ctx context.Context, q domain.Query) (domain.ResultSet, error) {

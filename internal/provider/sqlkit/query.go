@@ -63,6 +63,26 @@ func (r QueryRunner) Execute(ctx context.Context, q domain.Query) (domain.Result
 	return rs, nil
 }
 
+// Count 实现 domain.RowCounter：统计当前过滤条件下的总行数，忽略排序与分页。
+func (r QueryRunner) Count(ctx context.Context, q domain.Query) (int64, error) {
+	statement, err := BuildCount(r.Dialect, q)
+	if err != nil {
+		return 0, err
+	}
+	db, err := r.dbFor(ctx, q.Database)
+	if err != nil {
+		return 0, err
+	}
+	if db == nil {
+		return 0, domain.NewError(domain.CodeConnection, r.Op, "没有可用的数据库连接")
+	}
+	var total int64
+	if err := db.QueryRowContext(ctx, statement).Scan(&total); err != nil {
+		return 0, r.mapErr(err)
+	}
+	return total, nil
+}
+
 // RenderStatement 实现 domain.StatementRenderer：返回本次查询实际执行的方言语句文本，
 // 供历史与审计记录使用（浏览表数据时由 Ref / filter / sort / 分页生成 SELECT）。
 func (r QueryRunner) RenderStatement(q domain.Query) (string, error) {
