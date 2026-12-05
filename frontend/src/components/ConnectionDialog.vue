@@ -25,9 +25,15 @@ const extraParams = ref<{ key: string; value: string }[]>([]);
 const cfg = computed(() => formOf(form.value.kind));
 const isEdit = computed(() => !!props.editing?.name);
 const kindInfo = computed(() => kinds.value.find((k) => k.kind === form.value.kind));
+// 后端 listKinds 的顺序是 provider 的注册顺序，不代表展示顺序：
+// 这里按 KIND_ORDER 排序（MySQL 优先、关系型在前、SQLite 最后），
+// 后端只负责告知有哪些类型可用。
 const availableKinds = computed<Kind[]>(() =>
   kinds.value.length
-    ? kinds.value.map((k) => k.kind as Kind).filter((k) => KIND_ORDER.includes(k))
+    ? kinds.value
+        .map((k) => k.kind as Kind)
+        .filter((k) => KIND_ORDER.includes(k))
+        .sort((a, b) => KIND_ORDER.indexOf(a) - KIND_ORDER.indexOf(b))
     : KIND_ORDER,
 );
 

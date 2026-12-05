@@ -299,11 +299,23 @@ export const useWorkspace = defineStore("workspace", () => {
     activeConn.value = conn;
   }
 
-  function openQueryTab(conn: string) {
+  /**
+   * 新建查询页签。database 非空时在查询页里预先选中该库（库节点右键 / 悬停「执行查询」），
+   * 标题优先用库名，与导出 / 导入页签的命名规则一致。
+   */
+  function openQueryTab(conn: string, database = "") {
     const id = `q${++tabSeq}`;
-    tabs.value.push({ id, type: "query", conn, title: `查询 · ${conn}` });
+    const db = database.trim();
+    tabs.value.push({
+      id,
+      type: "query",
+      conn,
+      database: db || undefined,
+      title: `查询 · ${db || conn}`,
+    });
     activeTabId.value = id;
     activeConn.value = conn;
+    if (db) activeDb.value = db;
   }
 
   function openSQLTab(conn: string, sql: string, title?: string) {

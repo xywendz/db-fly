@@ -42,15 +42,16 @@ export const TLS_OPTIONS: TLSOption[] = [
   { value: "preferred", label: "优先 TLS" },
 ];
 
+/** 新建连接时的类型卡片顺序：关系型在前（MySQL 优先），随后文档型 / 检索引擎 / 键值，SQLite 最后。 */
 export const KIND_ORDER: Kind[] = [
   "mysql",
   "postgresql",
   "sqlserver",
   "oracle",
-  "sqlite",
   "mongodb",
   "elasticsearch",
   "redis",
+  "sqlite",
 ];
 
 export const KIND_FORMS: Record<Kind, KindForm> = {

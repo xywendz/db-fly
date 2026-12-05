@@ -726,7 +726,7 @@ function menuDb(e: MouseEvent, conn: string, db: string) {
   ]);
 
   const create: MenuItem[] = [
-    { label: "新建查询", icon: "terminal", action: () => store.openQueryTab(conn) },
+    { label: "新建查询", icon: "terminal", action: () => store.openQueryTab(conn, db) },
   ];
   if (kind === "redis") {
     create.push({ label: "新建 key", icon: "key", action: () => store.openRedisKeyTab(conn, db, "") });
@@ -734,7 +734,7 @@ function menuDb(e: MouseEvent, conn: string, db: string) {
     create.push({ label: "新建集合", icon: "layers", action: () => store.openMongoCollectionTab(conn, db, "") });
   } else if (kind === "elasticsearch") {
     create.push({ label: "新建索引", icon: "search", action: () => store.openESIndexTab(conn, db, "") });
-    create.push({ label: "新建查询 (DSL)", icon: "terminal", action: () => store.openQueryTab(conn) });
+    create.push({ label: "新建查询 (DSL)", icon: "terminal", action: () => store.openQueryTab(conn, db) });
   } else {
     create.push({
       label: "新建表",
@@ -981,6 +981,9 @@ function objIcon(o: ObjectInfo) {
                 </button>
                 <button class="btn-icon" style="width: 20px; height: 20px" :title="connKind(c.name) === 'redis' ? '新建 key' : connKind(c.name) === 'mongodb' ? '新建集合' : connKind(c.name) === 'elasticsearch' ? '新建索引' : '新建表'" @click.stop="connKind(c.name) === 'redis' ? store.openRedisKeyTab(c.name, db.name, '') : connKind(c.name) === 'mongodb' ? store.openMongoCollectionTab(c.name, db.name, '') : connKind(c.name) === 'elasticsearch' ? store.openESIndexTab(c.name, db.name, '') : store.openDesignerTab(c.name, db.name)">
                   <Icon name="plus" :size="13" />
+                </button>
+                <button class="btn-icon" style="width: 20px; height: 20px" title="执行查询（打开查询页并选中此库）" @click.stop="store.openQueryTab(c.name, db.name)">
+                  <Icon name="terminal" :size="12" />
                 </button>
                 <button class="btn-icon" style="width: 20px; height: 20px" title="更多操作" @click.stop="menuDb($event, c.name, db.name)">
                   <Icon name="more" :size="13" />

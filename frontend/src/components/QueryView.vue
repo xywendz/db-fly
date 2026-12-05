@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useWorkspace, type Tab } from "@/stores/workspace";
 import * as api from "@/api/client";
 import type { QueryOutcome, SavedQuery } from "@/types/domain";
@@ -13,7 +13,9 @@ const store = useWorkspace();
 const outcome = ref<QueryOutcome | null>(null);
 const loading = ref(false);
 const error = ref("");
-const database = ref("");
+// 库：从库节点打开时由 tab.database 预选，之后的选择回写到页签，
+// 这样切走再切回（App.vue 按 tab.id 重建组件）仍然保持。
+const database = ref(props.tab.database ?? "");
 const editorHeight = ref(180);
 const showSave = ref(false);
 const saving = ref(false);
@@ -49,6 +51,15 @@ function hasMutation(text: string) {
 }
 const executedMutation = ref(false);
 const affectedCount = computed(() => outcome.value?.summary.affected ?? 0);
+
+watch(database, (v) => {
+  props.tab.database = v || undefined;
+});
+
+onMounted(() => {
+  // 库节点直接打开查询页时，树可能还没加载过库列表（例如搜索态），补一次以便下拉能显示选中项。
+  if (!store.dbCache[props.tab.conn]) store.loadDatabases(props.tab.conn).catch(() => {});
+});
 
 async function run(explain: boolean) {
   if (!sql.value.trim()) {

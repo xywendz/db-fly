@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import { useWorkspace, type Tab, type TabType } from "@/stores/workspace";
 import * as api from "@/api/client";
-import { checkForUpdates, runtimeMode } from "@/runtime";
+import { checkForUpdates, onShowAbout, runtimeMode } from "@/runtime";
 import type { AppInfo, ConnectionConfig } from "@/types/domain";
 import type { MenuItem } from "@/types/ui";
 import Icon from "./components/ui/Icon.vue";
@@ -179,9 +179,13 @@ function onKey(e: KeyboardEvent) {
   else if (key === "f") { e.preventDefault(); store.togglePanel("favorites"); }
 }
 
+// 托盘右键「关于 db-fly」→ 后端唤起窗口并发事件 → 打开同一个关于弹窗。
+const offShowAbout = onShowAbout(() => void showAbout());
+
 onMounted(() => window.addEventListener("keydown", onKey));
 onUnmounted(() => {
   window.removeEventListener("keydown", onKey);
+  offShowAbout();
   stopDrag();
 });
 </script>

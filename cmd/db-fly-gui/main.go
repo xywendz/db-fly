@@ -107,15 +107,18 @@ func main() {
 
 	// GitHub Release 自动更新：启动后检查一次，此后每 6 小时轮询；发现新版本时
 	// 由 Wails 内置更新窗口展示下载进度、校验结果和“重启并应用”按钮。
+	//
+	// updatesReady / updateInitErr 记录自动更新是否可用：托盘「检查更新」需要据此
+	// 给出可读提示——GUI 以 -H windowsgui 编译，没有控制台，log 输出用户看不到。
+	var updateInitErr error
+	updatesReady := false
 	if err := selfupdate.Init(wailsApp.Updater, bridge.Version); err != nil {
 		log.Printf("自动更新初始化失败: %v", err)
+		updateInitErr = err
 	} else {
+		updatesReady = true
 		wailsApp.Event.On(selfupdate.CheckEvent, func(_ *application.CustomEvent) {
-			go func() {
-				if err := selfupdate.CheckNow(wailsApp.Context(), wailsApp.Updater); err != nil {
-					log.Printf("检查更新失败: %v", err)
-				}
-			}()
+			go checkUpdates(wailsApp)
 		})
 		selfupdate.StartBackgroundChecks(wailsApp.Context(), wailsApp.Updater)
 	}
@@ -140,9 +143,26 @@ func main() {
 
 	tray := wailsApp.SystemTray.New()
 	tray.SetIcon(appIcon)
+	tray.SetTooltip("db-fly · 数据库客户端")
 	trayMenu := wailsApp.Menu.New()
 	trayMenu.Add("显示窗口").OnClick(func(_ *application.Context) { window.Show().Focus() })
 	trayMenu.Add("隐藏窗口").OnClick(func(_ *application.Context) { window.Hide() })
+	trayMenu.AddSeparator()
+	// 检查更新：直接触发与前端「关于 → 检查更新」同一套流程，由 Wails 内置更新窗口
+	// 展示进度与结果；自动更新不可用时用系统对话框说明原因（没有控制台可看）。
+	trayMenu.Add("检查更新").OnClick(func(_ *application.Context) {
+		if !updatesReady {
+			showUpdateUnavailable(wailsApp, updateInitErr)
+			return
+		}
+		go checkUpdates(wailsApp)
+	})
+	// 关于：主窗口的「关于 db-fly」弹窗已包含版本、数据目录、已注册类型与更新入口，
+	// 这里先唤起窗口再让前端打开该弹窗，避免两套「关于」内容各自漂移。
+	trayMenu.Add("关于 db-fly").OnClick(func(_ *application.Context) {
+		window.Show().Focus()
+		wailsApp.Event.Emit(aboutEvent)
+	})
 	trayMenu.AddSeparator()
 	trayMenu.Add("退出 db-fly").OnClick(func(_ *application.Context) { wailsApp.Quit() })
 	tray.AttachWindow(window).SetMenu(trayMenu)
@@ -152,4 +172,29 @@ func main() {
 	if err := wailsApp.Run(); err != nil {
 		log.Fatalf("应用运行失败: %v", err)
 	}
+}
+
+// aboutEvent 由托盘「关于」发出，前端收到后在主窗口里打开「关于 db-fly」弹窗
+// （与工具栏入口共用同一个 Modal，见 frontend/src/App.vue）。
+const aboutEvent = "db-fly:about"
+
+// checkUpdates 触发一次用户可见的更新检查：Wails 会打开内置更新窗口，
+// 无论是否有新版本都会给出结果。并发请求由 selfupdate 内部合并。
+func checkUpdates(app *application.App) {
+	if app == nil || app.Updater == nil {
+		log.Printf("检查更新失败: 更新器不可用")
+		return
+	}
+	if err := selfupdate.CheckNow(app.Context(), app.Updater); err != nil {
+		log.Printf("检查更新失败: %v", err)
+	}
+}
+
+// showUpdateUnavailable 在自动更新不可用时给出可读原因（例如开发构建、网络受限）。
+func showUpdateUnavailable(app *application.App, initErr error) {
+	reason := "当前构建未启用自动更新。"
+	if initErr != nil {
+		reason = "自动更新不可用：" + initErr.Error()
+	}
+	app.Dialog.Error().SetTitle("检查更新").SetMessage(reason + "\n\n可手动到 GitHub Releases 下载最新版本。").Show()
 }

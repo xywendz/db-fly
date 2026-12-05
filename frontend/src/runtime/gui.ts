@@ -10,10 +10,19 @@ export const runtimeMode: RuntimeMode = "gui";
 export const raw: RawBridge = wailsRaw;
 
 const checkUpdatesEvent = "db-fly:check-updates";
+const aboutEvent = "db-fly:about";
 
 /** 请求后端打开 Wails 内置更新窗口并重新检查 GitHub Release。 */
 export async function checkForUpdates(): Promise<void> {
   await Events.Emit(checkUpdatesEvent, null);
+}
+
+/**
+ * 订阅后端发来的「关于」请求（系统托盘右键菜单「关于 db-fly」触发）；
+ * 返回取消订阅函数。Web 模式下没有托盘，实现为空。
+ */
+export function onShowAbout(handler: () => void): () => void {
+  return Events.On(aboutEvent, () => handler());
 }
 
 /** 订阅后端导入进度事件；返回取消订阅函数。 */
