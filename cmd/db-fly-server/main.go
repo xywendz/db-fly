@@ -12,8 +12,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,7 +21,9 @@ import (
 	"github.com/xywendz/db-fly/internal/auth"
 	"github.com/xywendz/db-fly/internal/bridge"
 	"github.com/xywendz/db-fly/internal/httpapi"
+	"github.com/xywendz/db-fly/internal/platform/config"
 	"github.com/xywendz/db-fly/internal/platform/logging"
+	"github.com/xywendz/db-fly/internal/platform/singleinstance"
 	"github.com/xywendz/db-fly/internal/webui"
 	// 注册全部数据库业务模块（各自 init() 自注册到 provider 注册中心）。
 	_ "github.com/xywendz/db-fly/internal/provider/all"
@@ -55,6 +57,35 @@ func main() {
 	}
 	defer closeLog()
 	log.Printf("日志目录: %s/logs", loggingBase)
+
+	// 单实例校验：同一数据目录只允许一个服务端进程，避免两个进程并发写同一份
+	// 账号库/配置库。锁的粒度是数据目录，需要并行多开时用 -data-dir 区分即可。
+	root := *dataDir
+	if root == "" {
+		dir, derr := config.DefaultDir()
+		if derr != nil {
+			log.Printf("确定数据目录失败: %v", derr)
+			return
+		}
+		root = dir
+	}
+	lock, err := singleinstance.Acquire(root)
+	if err != nil {
+		var running *singleinstance.RunningError
+		if errors.As(err, &running) {
+			log.Printf("%s", running.Prompt())
+			log.Printf("提示：若确需同时运行多个服务端，请用 -data-dir 指定不同的数据目录。")
+			return
+		}
+		log.Printf("单实例校验失败: %v", err)
+		return
+	}
+	defer func() {
+		if err := lock.Release(); err != nil {
+			log.Printf("释放实例锁失败: %v", err)
+		}
+	}()
+	*dataDir = root
 
 	// 对外监听且未指定邀请码时自动生成，避免公网被任意注册。
 	if !isLoopback(listenAddr) && *invite == "" {

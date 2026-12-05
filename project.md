@@ -137,6 +137,7 @@ CLI / GUI → app.Execute / Explain / ExecStatement
 - 配置文件权限 `0600`、目录 `0700`；审计日志为 JSONL，语句经 `Sanitize` 脱敏并截断至 1000 字符。
 - 只读连接：拒绝写语句、DDL 脚本与数据回写；CLI 写语句需 `--allow-write`，DDL/导入/回写需 `--yes` 二次确认。
 - 所有数据回写与导入均不拼接用户值，统一使用参数化语句或文档命令；标识符由各模块做方言转义与合法性校验。
+- 单实例运行：启动时锁住数据目录下的 `instance.lock`，同一数据目录只允许一个进程；锁由内核随进程释放，崩溃/强杀不留死锁（详见 2.11）。
 
 ### 1.7 里程碑状态
 
@@ -230,6 +231,8 @@ db-fly/
 │   │   ├── config/                 # config.json 读写、收藏与历史持久化
 │   │   ├── credential/             # DPAPI / AES-GCM 凭证库
 │   │   ├── audit/                  # JSONL 审计日志与脱敏
+│   │   ├── singleinstance/         # 单实例锁（数据目录级 flock / LockFileEx）
+│   │   ├── notify/                 # 启动期提示（原生对话框 / stderr）
 │   │   └── export/                 # CSV / JSON / Table 输出
 │   └── provider/
 │       ├── registry.go             # Register / Get / Kinds / Capabilities / Open
@@ -340,6 +343,20 @@ CLI、`internal/bridge` 与 Windows GUI 入口均为纯 Go：`CGO_ENABLED=0` 即
 | `github.com/redis/go-redis/v9` | v9.14.0 | Redis 客户端 |
 | `github.com/xuri/excelize/v2` | v2.9.1 | Excel 导入 |
 | 前端：`vue` / `pinia` / `vite` / `@wailsio/runtime` | Vue 3 工具链 | `frontend/` 桌面 UI |
+
+### 2.11 单实例运行
+
+系统中同一份数据目录只允许一个进程实例，由 `internal/platform/singleinstance` 提供：
+
+| 文件 | 作用 |
+| --- | --- |
+| `instance.lock` | 0 字节，只用于加锁：Unix 用 `flock(LOCK_EX\|LOCK_NB)`，Windows 用 `LockFileEx` 锁住 1MB 偏移处的 1 个字节（避开外部工具的读取区间） |
+| `instance.pid` | 纯文本，持有者 PID；先写 `.tmp` 再 `rename`，供重复启动时的提示文案使用 |
+
+- **判定**：加锁失败即视为"已有实例"，返回 `*RunningError`（含 PID 与锁文件路径，`errors.Is(err, ErrAlreadyRunning)` 可用）；加锁成功则写入本进程 PID。
+- **释放**：进程退出、崩溃或被强杀都由内核释放锁，不存在残留死锁；`instance.lock` 故意不删除——删除会让"解锁旧 inode"与"新建同名文件"产生双持有者竞态。
+- **粒度**：按数据目录而非可执行文件，服务端可用 `-data-dir` 并行多开不同目录的实例。
+- **提示**：GUI 在 `bootstrap.New` 之前校验（重复启动不触碰同一份 SQLite），命中后经 `internal/platform/notify` 弹原生 `MessageBoxW`（`-H windowsgui` 无控制台，只能走系统对话框）；服务端写日志并以 `-data-dir` 提示退出。
 
 ---
 
