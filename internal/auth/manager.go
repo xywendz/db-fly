@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -36,6 +37,11 @@ type Runtime struct {
 	UploadDir   string
 }
 
+// EventSink 按用户分发后端事件（SSE）。由 httpapi 在创建服务时注入。
+type EventSink interface {
+	Emit(userID, name string, data ...any)
+}
+
 // Manager 组合账号、会话与用户运行时注册表。
 type Manager struct {
 	root, usersDir, uploadOverride string
@@ -44,8 +50,23 @@ type Manager struct {
 	store                          *Store
 	sessions                       *Sessions
 	audit                          audit.Logger // 可能为 nil（按用户各自目录记日志）
+	eventSink                      EventSink
 	mu                             sync.Mutex
 	runtimes                       map[string]*Runtime
+}
+
+// SetEventSink 注入按用户分发事件的通道，供用户运行时的后台同步推送状态。
+func (m *Manager) SetEventSink(sink EventSink) { m.eventSink = sink }
+
+type userEventEmitter struct {
+	sink   EventSink
+	userID string
+}
+
+func (e userEventEmitter) Emit(name string, data ...any) {
+	if e.sink != nil {
+		e.sink.Emit(e.userID, name, data...)
+	}
 }
 
 func New(opt Options) (*Manager, error) {
@@ -173,6 +194,11 @@ func (m *Manager) RuntimeFor(userID string) (*Runtime, error) {
 	// 记录操作归属人，使审计日志可追溯到具体用户。
 	if base.App != nil {
 		base.App.Owner = u.Username
+		if m.eventSink != nil {
+			base.App.SetEmitter(userEventEmitter{sink: m.eventSink, userID: userID})
+		}
+		// 与 GUI 一致：登录用户运行时在后台静默同步（未登录 GitHub 时每轮立即返回）。
+		base.App.StartSync(context.Background())
 	}
 	m.runtimes[userID] = rt
 	return rt, nil

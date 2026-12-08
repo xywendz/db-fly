@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/xywendz/db-fly/internal/domain"
 	"github.com/xywendz/db-fly/internal/platform/audit"
@@ -76,6 +77,7 @@ func (a *App) SaveConnection(c domain.ConnectionConfig, password string, replace
 		c.Group = group
 	}
 	c.Password = ""
+	c.UpdatedAt = time.Now()
 
 	if replacePassword || password != "" {
 		if password == "" {
@@ -121,6 +123,7 @@ func (a *App) RemoveConnection(nameOrID string) error {
 	if !config.RemoveConnection(cfg, c.ID) {
 		return domain.NewError(domain.CodeNotFound, "connection", "连接 %q 不存在", nameOrID)
 	}
+	config.AddSyncTombstone(cfg, domain.SyncTombConnection, c.ID, time.Now())
 	if err := a.Config.Save(cfg); err != nil {
 		return err
 	}

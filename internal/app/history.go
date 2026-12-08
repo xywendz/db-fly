@@ -204,10 +204,24 @@ func (a *App) SaveSavedQuery(q config.SavedQuery) (config.SavedQuery, error) {
 
 // DeleteSavedQuery 按 ID 或名称删除收藏。目录会保留，便于继续收藏。
 func (a *App) DeleteSavedQuery(nameOrID string) error {
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
+	var removedID string
+	for _, q := range cfg.SavedQueries {
+		if q.ID == nameOrID || q.Name == nameOrID {
+			removedID = q.ID
+			break
+		}
+	}
 	return a.mutateConfig(func(cfg *config.Config) error {
 		if !config.RemoveSavedQuery(cfg, nameOrID) {
 			return domain.NewError(domain.CodeNotFound, "saved_query",
 				"收藏 %q 不存在", nameOrID)
+		}
+		if removedID != "" {
+			config.AddSyncTombstone(cfg, domain.SyncTombQuery, removedID, time.Now())
 		}
 		return nil
 	})
@@ -329,6 +343,7 @@ func (a *App) DeleteSavedFolder(name string) ([]string, error) {
 			cfg.SavedQueries[i].Name = uniqueRootName(cfg.SavedQueries, cfg.SavedQueries[i].Name, name, i)
 		}
 		config.RemoveSavedFolder(cfg, name)
+		config.AddSyncTombstone(cfg, domain.SyncTombFolder, name, time.Now())
 		folders = config.CollectSavedFolders(cfg)
 		return nil
 	})

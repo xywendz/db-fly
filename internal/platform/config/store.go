@@ -67,6 +67,8 @@ type Config struct {
 	// SavedFolders 是收藏目录；旧配置中仅由收藏引用的目录会在读取时自动补齐。
 	SavedFolders []string     `json:"saved_folders,omitempty"`
 	SavedQueries []SavedQuery `json:"saved_queries,omitempty"`
+	// SyncTombstones 记录跨设备同步时的删除标记，避免已删除项被对端重新推回。
+	SyncTombstones []domain.SyncTombstone `json:"sync_tombstones,omitempty"`
 	// QueryHistory 仅用于兼容旧版 config.json；新数据一律写入 history.json。
 	QueryHistory []QueryHistoryEntry `json:"query_history,omitempty"`
 }

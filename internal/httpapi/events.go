@@ -52,6 +52,11 @@ func (h *eventHub) emitFor(userID, name string, data ...any) {
 	}
 }
 
+// Emit 实现 auth.EventSink，让后台任务也能按用户推送事件。
+func (h *eventHub) Emit(userID, name string, data ...any) {
+	h.emitFor(userID, name, data...)
+}
+
 // userEmitter 把某个用户的 Bridge 事件绑定到该用户的 SSE 连接集合。
 type userEmitter struct {
 	hub    *eventHub

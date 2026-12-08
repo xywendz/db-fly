@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   applySettings,
   DEFAULT_SETTINGS,
@@ -10,6 +10,9 @@ import {
   type UISettings,
 } from "@/stores/settings";
 import * as api from "@/api/client";
+import { openExternal } from "@/runtime";
+import { useWorkspace } from "@/stores/workspace";
+import type { LoginSession, SyncStatus } from "@/types/domain";
 import Modal from "./ui/Modal.vue";
 import Icon from "./ui/Icon.vue";
 
@@ -17,15 +20,157 @@ const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
 
 const settings = useSettings();
+const ws = useWorkspace();
 const draft = ref<UISettings>({ ...settings.state });
+
+// ---- GitHub 同步 ----
+const syncStatus = ref<SyncStatus | null>(null);
+const loginSession = ref<LoginSession | null>(null);
+const gistId = ref("");
+const syncBusy = ref(false);
+let loginTimer = 0;
+
+const syncStateText = computed(() => {
+  switch (syncStatus.value?.state) {
+    case "syncing": return "正在同步";
+    case "error": return "同步失败，等待重试";
+    case "login": return "等待 GitHub 授权";
+    case "idle": return "已就绪";
+    default: return "未登录";
+  }
+});
+
+function errorMessage(e: unknown): string {
+  return (e as { message?: string })?.message || String(e || "未知错误");
+}
+
+async function refreshSyncStatus() {
+  try {
+    const s = await api.syncStatus();
+    syncStatus.value = s;
+    gistId.value = s.gist_id || "";
+    if (s.state === "login") {
+      await pollLogin();
+    } else {
+      stopLoginPolling();
+    }
+  } catch {
+    syncStatus.value = null;
+  }
+}
+
+function stopLoginPolling() {
+  if (loginTimer) window.clearInterval(loginTimer);
+  loginTimer = 0;
+}
+
+async function pollLogin() {
+  try {
+    const session = await api.syncLoginPoll();
+    loginSession.value = session;
+    if (session.status === "success") {
+      stopLoginPolling();
+      ws.setStatus("GitHub 登录成功，同步已在后台启动", "ok");
+      void refreshSyncStatus();
+    } else if (session.status === "expired" || session.status === "denied") {
+      stopLoginPolling();
+      ws.setStatus(session.status === "denied" ? "已拒绝 GitHub 授权" : "授权已过期，请重试", "warn");
+      void refreshSyncStatus();
+    }
+  } catch {
+    // pending 与限速都通过正常返回值表达，网络抖动时等待下一轮即可。
+  }
+}
+
+async function startLogin() {
+  try {
+    loginSession.value = await api.syncLoginStart();
+    void refreshSyncStatus();
+    stopLoginPolling();
+    loginTimer = window.setInterval(() => void pollLogin(), 2000);
+  } catch (e) {
+    ws.setStatus(errorMessage(e), "error");
+  }
+}
+
+function cancelLogin() {
+  stopLoginPolling();
+  loginSession.value = null;
+  void api.syncLoginCancel().catch(() => undefined);
+  void refreshSyncStatus();
+}
+
+async function openVerifyUrl() {
+  if (!loginSession.value) return;
+  await openExternal(loginSession.value.verification_uri);
+}
+
+async function copyLoginCode() {
+  if (!loginSession.value) return;
+  try {
+    await navigator.clipboard.writeText(loginSession.value.user_code);
+    ws.setStatus("验证码已复制", "ok");
+  } catch {
+    ws.setStatus("复制失败，请手动输入", "warn");
+  }
+}
+
+async function syncNow() {
+  syncBusy.value = true;
+  try {
+    await api.syncNow();
+    ws.setStatus("同步完成", "ok");
+    void refreshSyncStatus();
+  } catch (e) {
+    ws.setStatus(errorMessage(e), "error");
+  } finally {
+    syncBusy.value = false;
+  }
+}
+
+async function applyGistId() {
+  syncBusy.value = true;
+  try {
+    await api.syncSetGistID(gistId.value.trim());
+    ws.setStatus("已切换同步 Gist", "ok");
+    void refreshSyncStatus();
+  } catch (e) {
+    ws.setStatus(errorMessage(e), "error");
+  } finally {
+    syncBusy.value = false;
+  }
+}
+
+async function logout() {
+  if (!(await ws.confirm({
+    title: "退出 GitHub 登录",
+    message: "确定退出并停止同步吗？",
+    confirmText: "退出登录",
+    danger: true,
+  }))) return;
+  try {
+    await api.syncLogout();
+    ws.setStatus("已退出登录", "ok");
+    void refreshSyncStatus();
+  } catch (e) {
+    ws.setStatus(errorMessage(e), "error");
+  }
+}
+
+onBeforeUnmount(stopLoginPolling);
 
 /** 编辑时即时预览；取消 / 关闭时恢复已保存的设置。 */
 watch(draft, (v) => applySettings(v), { deep: true });
 watch(
   () => props.open,
   (open) => {
-    if (open) draft.value = { ...settings.state };
-    else applySettings(settings.state);
+    if (open) {
+      draft.value = { ...settings.state };
+      void refreshSyncStatus();
+    } else {
+      applySettings(settings.state);
+      stopLoginPolling();
+    }
   },
 );
 
@@ -129,6 +274,55 @@ function save() {
       <div class="divider-h"></div>
 
       <section>
+        <div class="section-title"><Icon name="refresh" :size="12" /> GitHub 同步</div>
+        <template v-if="syncStatus?.logged_in">
+          <div class="sync-row">
+            <span class="sync-label">账号</span>
+            <strong>{{ syncStatus.login || "已登录" }}</strong>
+          </div>
+          <div class="sync-row">
+            <span class="sync-label">状态</span>
+            <span>{{ syncStateText }}</span>
+            <span v-if="syncStatus.last_success_at" class="faint">
+              · 最近成功 {{ syncStatus.last_success_at.replace("T", " ").slice(0, 19) }}
+            </span>
+          </div>
+          <div v-if="syncStatus.last_error" class="sync-error">最近错误：{{ syncStatus.last_error }}</div>
+          <div class="sync-row">
+            <span class="sync-label">Gist ID</span>
+            <input v-model="gistId" class="mono" placeholder="留空由系统自动发现" />
+            <button class="btn btn-sm" :disabled="syncBusy" @click="applyGistId">应用</button>
+          </div>
+          <div class="sync-actions">
+            <button class="btn btn-sm" :disabled="syncBusy" @click="syncNow">
+              <Icon name="refresh" :size="13" /> 立即同步
+            </button>
+            <button class="btn btn-sm" @click="logout">退出登录</button>
+          </div>
+          <p class="field-hint">同步连接、分组、收藏脚本；不上传密码、查询历史与偏好。Gist 为私有，但 GitHub 的 gist 权限覆盖账号下所有 Gist。</p>
+        </template>
+        <template v-else>
+          <p class="field-hint" style="margin: 0 0 8px">
+            使用 GitHub 设备码授权，把连接与收藏同步到你的私有 Gist；密码与查询历史始终留在本机。
+          </p>
+          <button class="btn btn-primary btn-sm" :disabled="!!loginSession" @click="startLogin">
+            使用 GitHub 登录
+          </button>
+        </template>
+        <div v-if="loginSession && loginSession.status === 'pending'" class="login-box">
+          <div class="login-box__code">{{ loginSession.user_code }}</div>
+          <div class="login-box__actions">
+            <button class="btn btn-sm" @click="openVerifyUrl"><Icon name="link" :size="13" /> 打开授权页面</button>
+            <button class="btn btn-sm" @click="copyLoginCode"><Icon name="copy" :size="13" /> 复制验证码</button>
+            <button class="btn btn-sm" @click="cancelLogin">取消</button>
+          </div>
+          <p class="field-hint">正在等待授权，完成后会自动关闭；授权码有效期 15 分钟。</p>
+        </div>
+      </section>
+
+      <div class="divider-h"></div>
+
+      <section>
         <div class="section-title"><Icon name="database" :size="12" /> 数据与操作</div>
         <div class="form-grid">
           <div class="field">
@@ -180,4 +374,15 @@ function save() {
 input[type="range"] { padding: 0; border: 0; background: transparent; accent-color: var(--accent); cursor: pointer; width: 100%; }
 input[type="range"]:focus { box-shadow: none; }
 section { min-width: 0; }
+.sync-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: var(--fs-xs); }
+.sync-row input { flex: 1; min-width: 0; }
+.sync-label { width: 72px; flex-shrink: 0; color: var(--text-dim); }
+.sync-error { padding: 5px 0; color: var(--danger); font-size: var(--fs-xxs); word-break: break-all; }
+.sync-actions { display: flex; gap: 8px; padding-top: 8px; }
+.login-box {
+  margin-top: 10px; padding: 10px 12px; border: 1px dashed var(--accent);
+  border-radius: var(--radius-sm); background: var(--accent-soft);
+}
+.login-box__code { font-size: 20px; font-weight: 700; letter-spacing: .12em; text-align: center; margin-bottom: 8px; }
+.login-box__actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
 </style>

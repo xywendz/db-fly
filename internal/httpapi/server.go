@@ -48,10 +48,13 @@ func New(mgr *auth.Manager, opt Options) (*Server, error) {
 	}
 	// 多用户模式不使用包级默认事件发射器，改由每次请求按用户注入。
 	bridge.SetDefaultEmitter(nil)
-	return &Server{
+	s := &Server{
 		auth: mgr, version: opt.Version, static: opt.Static,
 		events: newEventHub(), logf: log.Printf,
-	}, nil
+	}
+	// 后台同步运行在请求之外，需要按用户把事件送到 SSE 连接。
+	mgr.SetEventSink(s.events)
+	return s, nil
 }
 
 // Handler 返回完整的 HTTP 处理器：用户会话 → 异常恢复 → 路由。

@@ -14,6 +14,7 @@ import * as domain$0 from "../domain/models.js";
  * @property {string} data_dir
  * @property {string} secrets_name
  * @property {string[] | null} kinds
+ * @property {string} [repository]
  */
 
 /**
@@ -46,6 +47,7 @@ import * as domain$0 from "../domain/models.js";
  * @property {number} batch_size
  * @property {boolean} transaction
  * @property {boolean} dry_run
+ * @property {string} job_id - JobID 由前端生成，用于把进度事件关联到当前导入任务。
  */
 
 /**

@@ -26,12 +26,16 @@ const (
 	// wrong owner silently disables every update check.
 	repository    = "xywendz/db-fly"
 	checksumAsset = "checksums.txt"
+	// Repository 供「关于」页展示与打开项目主页，避免前端硬编码仓库地址。
+	Repository = "https://github.com/" + repository
 
 	checkInterval = 6 * time.Hour
-	checkTimeout  = 10 * time.Minute
+	// 更新包体积可能达到数十 MB；外层 ctx 必须比 HTTP 客户端超时更长，
+	// 否则慢网络下刚下载就会被外层取消，续传也无从谈起。
+	checkTimeout  = 35 * time.Minute
 	helperTimeout = 45 * time.Second
 	initialDelay  = 10 * time.Second
-	httpTimeout   = 5 * time.Minute
+	httpTimeout   = 30 * time.Minute
 	expectedOS    = "windows"
 	expectedArch  = "amd64"
 	assetNameBase = "db-fly-gui"
@@ -149,6 +153,10 @@ func check(ctx context.Context, u *updater.Updater, alwaysShow bool) error {
 
 func normalizeVersion(version string) string {
 	v := strings.TrimSpace(version)
+	if v == "" {
+		// 空版本会被 updater 的配置校验拒绝，导致自动更新静默失效。
+		return "dev"
+	}
 	if m := gitDescribe.FindStringSubmatch(v); m != nil {
 		return m[1] + "+" + m[2] + "." + m[3]
 	}

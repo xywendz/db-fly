@@ -53,6 +53,7 @@ type AppInfo struct {
 	DataDir     string   `json:"data_dir"`
 	SecretsName string   `json:"secrets_name"`
 	Kinds       []string `json:"kinds"`
+	Repository  string   `json:"repository,omitempty"`
 }
 
 // ImportOutcomeDTO 是 app.ImportOutcome 的前端镜像，移除了不可序列化的内部字段。

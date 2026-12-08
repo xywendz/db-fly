@@ -13,7 +13,7 @@ func TestNormalizeVersion(t *testing.T) {
 		"v1.2.3-4-gdeadbee": "v1.2.3+4.gdeadbee",
 		"1.2.3-9-gabc1234":  "1.2.3+9.gabc1234",
 		"dev":               "dev",
-		"":                  "",
+		"":                  "dev",
 	}
 	for in, want := range cases {
 		if got := normalizeVersion(in); got != want {

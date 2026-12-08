@@ -19,6 +19,18 @@ import (
 	"github.com/xywendz/db-fly/internal/provider"
 )
 
+// 同步相关事件名。前端订阅后刷新界面，不需要轮询配置文件。
+const (
+	EventSyncState   = "sync:state"
+	EventSyncApplied = "sync:applied"
+)
+
+// EventEmitter 把后端事件推送给前端；GUI 由 Wails 事件总线实现，
+// B/S 模式由按用户隔离的 SSE 发射器实现。
+type EventEmitter interface {
+	Emit(name string, data ...any)
+}
+
 // App 聚合配置、凭证、审计与会话缓存，是所有用例的入口。
 type App struct {
 	Config  config.Store
@@ -33,6 +45,17 @@ type App struct {
 	cfgMu     sync.Mutex
 	historyMu sync.Mutex
 	sessions  map[string]domain.Session
+	emitter   EventEmitter
+	sync      *SyncManager
+}
+
+// SetEmitter 注入事件发射器；必须在 StartSync 前调用，以便前端收到首次状态推送。
+func (a *App) SetEmitter(e EventEmitter) { a.emitter = e }
+
+func (a *App) emit(name string, data ...any) {
+	if a.emitter != nil {
+		a.emitter.Emit(name, data...)
+	}
 }
 
 // mutateConfig 串行化「读取 → 修改 → 保存」，避免收藏与连接管理互相覆盖。
@@ -110,6 +133,7 @@ func New(cfg config.Store, secrets credential.Store, logs audit.Logger, history 
 	}
 	// 用归属人注入器包裹真实日志器（Nop 也无害），使审计记录自动带 owner。
 	a.Audit = &ownerAudit{inner: logs, app: a}
+	a.sync = newSyncManager(a)
 	return a
 }
 
@@ -122,8 +146,11 @@ func NewID() string {
 	return hex.EncodeToString(b)
 }
 
-// Close 关闭全部会话，应在程序退出时调用。
+// Close 停止后台同步并关闭全部会话，应在程序退出时调用。
 func (a *App) Close() error {
+	if a.sync != nil {
+		a.sync.Stop()
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var firstErr error

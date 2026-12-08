@@ -146,6 +146,8 @@ type ConnectionConfig struct {
 	TimeoutSec int               `json:"timeout_sec,omitempty"`
 	Group      string            `json:"group,omitempty"`
 	Color      string            `json:"color,omitempty"`
+	// UpdatedAt 用于跨设备同步时裁决同一连接的并发修改；旧配置缺该字段时为零值。
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
 
 	Password string `json:"-"`
 }

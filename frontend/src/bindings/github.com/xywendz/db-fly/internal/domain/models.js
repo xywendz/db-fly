@@ -69,6 +69,7 @@
  * @property {number} [timeout_sec]
  * @property {string} [group]
  * @property {string} [color]
+ * @property {string} [updated_at] - UpdatedAt 用于跨设备同步时裁决同一连接的并发修改；旧配置缺该字段时为零值。
  */
 
 /**
@@ -303,6 +304,7 @@ export const QueryLanguage = {
  * @property {number} affected
  * @property {number} duration_ms
  * @property {number} pages
+ * @property {number} [total_rows] - TotalRows 是过滤后的总行数，不受 Offset / MaxRows 影响。
  * @property {boolean} [truncated]
  * @property {ServerMessage[] | null} [messages]
  */

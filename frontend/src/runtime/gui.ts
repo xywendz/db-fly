@@ -1,6 +1,6 @@
 // GUI 本地模式运行时：Wails 数字 ID IPC + 原生文件对话框。
 // 仅在 `npm run build` / `npm run dev` (--mode gui) 时被打进产物。
-import { Dialogs, Events } from "@wailsio/runtime";
+import { Browser, Dialogs, Events } from "@wailsio/runtime";
 import { raw as wailsRaw } from "../api/bridge";
 import type { AuthUser, ImportProgressHandler, PickedFile, RawBridge, RuntimeMode } from "./types";
 
@@ -23,6 +23,24 @@ export async function checkForUpdates(): Promise<void> {
  */
 export function onShowAbout(handler: () => void): () => void {
   return Events.On(aboutEvent, () => handler());
+}
+
+/** 订阅后端事件（Wails 事件总线）；返回取消订阅函数。 */
+export function onEvent<T>(name: string, handler: (payload: T) => void): () => void {
+  const off = Events.On(name, (event: any) => {
+    const payload = Array.isArray(event?.data) ? event.data[0] : event?.data;
+    if (payload !== undefined) handler(payload as T);
+  });
+  return typeof off === "function" ? (off as () => void) : () => undefined;
+}
+
+/** 在系统浏览器中打开外部链接（设备码验证页等）。 */
+export async function openExternal(url: string): Promise<void> {
+  try {
+    await Browser.OpenURL(url);
+  } catch {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
 }
 
 /** 订阅后端导入进度事件；返回取消订阅函数。 */

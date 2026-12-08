@@ -45,6 +45,9 @@ var allowedMethods = map[string]struct{}{
 	"SaveSavedQuery": {}, "DeleteSavedQuery": {},
 	"ListSavedFolders": {}, "SaveSavedFolder": {}, "RenameSavedFolder": {}, "DeleteSavedFolder": {},
 	"ListPreferences": {}, "SavePreferences": {},
+	// GitHub 登录与同步
+	"SyncStatus": {}, "SyncLoginStart": {}, "SyncLoginPoll": {}, "SyncLoginCancel": {},
+	"SyncLogout": {}, "SyncNow": {}, "SyncSetGistID": {}, "SyncNotifyActive": {},
 }
 
 type rpcRequest struct {

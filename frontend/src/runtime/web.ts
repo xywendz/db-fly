@@ -129,6 +129,28 @@ export async function pickImportFile(): Promise<PickedFile | null> {
   return { path: body.path, name: body.name || file.name };
 }
 
+/** 订阅后端事件；Web 模式使用 SSE，取消订阅时关闭连接。 */
+export function onEvent<T>(name: string, handler: (payload: T) => void): () => void {
+  const source = new EventSource("/api/events", { withCredentials: true });
+  source.onmessage = (event: MessageEvent<string>) => {
+    let payload: any;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (payload?.name !== name) return;
+    const data = Array.isArray(payload.data) ? payload.data[0] : payload.data;
+    if (data !== undefined) handler(data as T);
+  };
+  return () => source.close();
+}
+
+/** Web 模式只能由浏览器打开外部链接。 */
+export async function openExternal(url: string): Promise<void> {
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 /** 订阅后端导入进度事件；Web 模式复用每条 SSE 连接，取消订阅时关闭连接。 */
 export function onImportProgress(handler: ImportProgressHandler): () => void {
   const source = new EventSource("/api/events", { withCredentials: true });

@@ -3,6 +3,7 @@ package bridge
 import (
 	"github.com/xywendz/db-fly/internal/platform/config"
 	"github.com/xywendz/db-fly/internal/provider"
+	"github.com/xywendz/db-fly/internal/selfupdate"
 )
 
 // ListHistory 返回最近的查询/导入历史（最新在前），limit<=0 表示全部。
@@ -81,5 +82,6 @@ func (b *Bridge) Info() (AppInfo, error) {
 		DataDir:     b.dataDir,
 		SecretsName: b.secretsName,
 		Kinds:       kinds,
+		Repository:  selfupdate.Repository,
 	}, nil
 }

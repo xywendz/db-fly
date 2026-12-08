@@ -11,6 +11,8 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"net/http"
+	"runtime"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -51,6 +53,16 @@ func assetFS() fs.FS {
 type emitter struct{ wailsApp *application.App }
 
 func (e emitter) Emit(name string, data ...any) { e.wailsApp.Event.Emit(name, data...) }
+
+// noCacheAssets 禁止 WebView 缓存内嵌 index.html。
+// 升级后若 WebView2 仍使用缓存的旧 index.html，会继续引用已被新构建删除的
+// bundle，表现为「版本更新了但界面没变」。资源全部来自本地嵌入 FS，禁用缓存没有性能代价。
+func noCacheAssets(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
 
 func main() {
 	// 自动更新的 helper 模式：updater 会用同一个可执行文件加环境变量拉起一个
@@ -98,7 +110,8 @@ func main() {
 			svc,
 		},
 		Assets: application.AssetOptions{
-			Handler: application.BundledAssetFileServer(assetFS()),
+			Handler:    application.BundledAssetFileServer(assetFS()),
+			Middleware: noCacheAssets,
 		},
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: true,
@@ -112,19 +125,32 @@ func main() {
 	// 给出可读提示——GUI 以 -H windowsgui 编译，没有控制台，log 输出用户看不到。
 	var updateInitErr error
 	updatesReady := false
-	if err := selfupdate.Init(wailsApp.Updater, bridge.Version); err != nil {
+	if runtime.GOOS != "windows" {
+		// 发布资产只覆盖 Windows；其他平台跳过初始化，避免每次检查都报"无可用资产"。
+		updateInitErr = errors.New("当前平台暂不支持应用内自动更新")
+	} else if err := selfupdate.Init(wailsApp.Updater, bridge.Version); err != nil {
 		log.Printf("自动更新初始化失败: %v", err)
 		updateInitErr = err
 	} else {
 		updatesReady = true
-		wailsApp.Event.On(selfupdate.CheckEvent, func(_ *application.CustomEvent) {
-			go checkUpdates(wailsApp)
-		})
 		selfupdate.StartBackgroundChecks(wailsApp.Context(), wailsApp.Updater)
 	}
+	// 监听器必须始终注册：即使初始化失败，前端「检查更新」也能得到明确提示，
+	// 而不是只显示一句无效的「已发起检查」。
+	wailsApp.Event.On(selfupdate.CheckEvent, func(_ *application.CustomEvent) {
+		if !updatesReady {
+			showUpdateUnavailable(wailsApp, updateInitErr)
+			return
+		}
+		go checkUpdates(wailsApp)
+	})
 
 	// 创建应用后注入事件发射器：Bridge 通过包级变量把进度/通知转发到 wails 事件总线。
-	bridge.SetDefaultEmitter(emitter{wailsApp: wailsApp})
+	bus := emitter{wailsApp: wailsApp}
+	bridge.SetDefaultEmitter(bus)
+	core.SetEmitter(bus)
+	// 设备码登录与 Gist 同步在后台静默运行；未登录时每轮立即返回。
+	core.StartSync(wailsApp.Context())
 
 	window := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:      "main",

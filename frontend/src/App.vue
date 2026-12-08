@@ -2,8 +2,14 @@
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import { useWorkspace, type Tab, type TabType } from "@/stores/workspace";
 import * as api from "@/api/client";
-import { checkForUpdates, onShowAbout, runtimeMode } from "@/runtime";
-import type { AppInfo, ConnectionConfig } from "@/types/domain";
+import { checkForUpdates, onEvent, onShowAbout, runtimeMode } from "@/runtime";
+import type {
+  AppInfo,
+  ConnectionConfig,
+  SyncAppliedEvent,
+  SyncEvent,
+  SyncStatus,
+} from "@/types/domain";
 import type { MenuItem } from "@/types/ui";
 import Icon from "./components/ui/Icon.vue";
 import Modal from "./components/ui/Modal.vue";
@@ -45,6 +51,7 @@ const about = ref("");
 const aboutInfo = ref<AppInfo | null>(null);
 const checkingUpdate = ref(false);
 const updateStatus = ref("");
+const syncStatus = ref<SyncStatus | null>(null);
 const tabMenu = ref({ open: false, x: 0, y: 0, items: [] as MenuItem[] });
 const dragging = ref<"left" | "right" | null>(null);
 
@@ -187,9 +194,27 @@ function onKey(e: KeyboardEvent) {
 // 托盘右键「关于 db-fly」→ 后端唤起窗口并发事件 → 打开同一个关于弹窗。
 const offShowAbout = onShowAbout(() => void showAbout());
 
-onMounted(() => window.addEventListener("keydown", onKey));
+// 同步保持静默：状态事件只更新指示，远端数据真正落地时才刷新界面。
+const syncOffs: (() => void)[] = [];
+function onWindowFocus() {
+  void api.syncNotifyActive().catch(() => undefined);
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onKey);
+  window.addEventListener("focus", onWindowFocus);
+  syncOffs.push(onEvent<SyncEvent>("sync:state", (event) => { syncStatus.value = event; }));
+  syncOffs.push(onEvent<SyncAppliedEvent>("sync:applied", () => {
+    store.invalidateAll();
+    void store.loadConnections();
+    store.favoritesRev += 1;
+  }));
+  void api.syncStatus().then((s) => { syncStatus.value = s; }).catch(() => undefined);
+});
 onUnmounted(() => {
   window.removeEventListener("keydown", onKey);
+  window.removeEventListener("focus", onWindowFocus);
+  syncOffs.forEach((off) => off());
   offShowAbout();
   stopDrag();
 });
@@ -322,7 +347,7 @@ onUnmounted(() => {
       </template>
     </div>
 
-    <StatusBar />
+    <StatusBar :sync-status="syncStatus" @open-settings="settingsOpen = true" />
 
     <ToastHost />
     <ConfirmDialog />
@@ -379,10 +404,10 @@ onUnmounted(() => {
             <span class="about-value">
               <a
                 class="about-link mono"
-                href="https://github.com/xywendz/db-fly"
+                :href="aboutInfo?.repository || 'https://github.com/xywendz/db-fly'"
                 target="_blank"
                 rel="noopener noreferrer"
-              >https://github.com/xywendz/db-fly</a>
+              >{{ aboutInfo?.repository || "https://github.com/xywendz/db-fly" }}</a>
             </span>
           </div>
         </div>

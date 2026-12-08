@@ -2,6 +2,7 @@ package app
 
 import (
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/xywendz/db-fly/internal/domain"
@@ -103,6 +104,7 @@ func (a *App) DeleteConnectionGroup(name string) ([]string, error) {
 			return domain.NewError(domain.CodeNotFound, "connection_group", "分组 %q 不存在", name)
 		}
 		config.RemoveConnectionGroup(cfg, name)
+		config.AddSyncTombstone(cfg, domain.SyncTombGroup, name, time.Now())
 		groups = config.CollectConnectionGroups(cfg)
 		return nil
 	})

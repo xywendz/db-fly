@@ -50,6 +50,7 @@ export interface ConnectionConfig {
   timeout_sec?: number;
   group?: string;
   color?: string;
+  updated_at?: string;
 }
 
 export interface KindInfo {
@@ -375,6 +376,36 @@ export interface AppInfo {
   data_dir: string;
   secrets_name: string;
   kinds: string[];
+  repository?: string;
+}
+
+// ===== GitHub 设备码登录与数据同步 =====
+
+/** time.Time 零值可能被序列化为空串，展示时需容错。 */
+export interface SyncStatus {
+  logged_in: boolean;
+  login?: string;
+  /** disabled | login | idle | syncing | error */
+  state: string;
+  last_success_at?: string;
+  last_error?: string;
+  gist_id?: string;
+}
+
+export interface LoginSession {
+  user_code: string;
+  verification_uri: string;
+  expires_at?: string;
+  /** pending | success | expired | denied | none */
+  status: string;
+}
+
+export interface SyncEvent extends SyncStatus {
+  login_session?: LoginSession;
+}
+
+export interface SyncAppliedEvent {
+  applied?: boolean;
 }
 
 // ===== 配置层（与 internal/platform/config 的 JSON 标签对齐） =====

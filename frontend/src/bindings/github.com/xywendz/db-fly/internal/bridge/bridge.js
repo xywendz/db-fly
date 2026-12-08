@@ -14,6 +14,9 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as app$0 from "../app/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as domain$0 from "../domain/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -504,6 +507,65 @@ export function SetConnectionGroup(nameOrID, group) {
  */
 export function ShowCreateObject(conn, ref) {
     return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.ShowCreateObject", conn, ref);
+}
+
+/**
+ * @returns {$CancellablePromise<void>}
+ */
+export function SyncLoginCancel() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncLoginCancel");
+}
+
+/**
+ * @returns {$CancellablePromise<app$0.LoginSession>}
+ */
+export function SyncLoginPoll() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncLoginPoll");
+}
+
+/**
+ * @returns {$CancellablePromise<app$0.LoginSession>}
+ */
+export function SyncLoginStart() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncLoginStart");
+}
+
+/**
+ * @returns {$CancellablePromise<void>}
+ */
+export function SyncLogout() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncLogout");
+}
+
+/**
+ * @returns {$CancellablePromise<void>}
+ */
+export function SyncNotifyActive() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncNotifyActive");
+}
+
+/**
+ * @returns {$CancellablePromise<void>}
+ */
+export function SyncNow() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncNow");
+}
+
+/**
+ * @param {string} id
+ * @returns {$CancellablePromise<void>}
+ */
+export function SyncSetGistID(id) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncSetGistID", id);
+}
+
+/**
+ * GitHub 设备码登录与后台同步。默认情况未登录时所有同步调用会立即返回，
+ * 不需要前端做额外状态判断。
+ * @returns {$CancellablePromise<app$0.SyncStatus>}
+ */
+export function SyncStatus() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncStatus");
 }
 
 /**

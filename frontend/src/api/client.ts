@@ -23,6 +23,8 @@ import type {
   ServerInfo,
   TableDefinition,
   TableSchema,
+  LoginSession,
+  SyncStatus,
 } from "@/types/domain";
 // @/runtime 在编译期由 Vite alias 指向 GUI 或 Web 实现；
 // 43 个业务门面与 UI 组件在两种模式下完全一致。
@@ -197,3 +199,14 @@ export const renameSavedFolder = (oldName: string, newName: string) =>
 export const deleteSavedFolder = (name: string) => call<string[]>(raw.DeleteSavedFolder(name), false);
 export const listPreferences = () => call<any>(raw.ListPreferences(), false);
 export const savePreferences = (p: any) => call<boolean>(raw.SavePreferences(p), false);
+
+// ===== GitHub 登录与同步 =====
+export const syncStatus = () => call<SyncStatus>(raw.SyncStatus(), false);
+export const syncLoginStart = () => call<LoginSession>(raw.SyncLoginStart(), false);
+export const syncLoginPoll = () => call<LoginSession>(raw.SyncLoginPoll(), false);
+export const syncLoginCancel = () => call<void>(raw.SyncLoginCancel(), false);
+export const syncLogout = () => call<void>(raw.SyncLogout(), false);
+export const syncNow = () => call<void>(raw.SyncNow(), false);
+/** Go 方法名是 SyncSetGistID（ID 大写）。 */
+export const syncSetGistID = (id: string) => call<void>(raw.SyncSetGistID(id), false);
+export const syncNotifyActive = () => call<void>(raw.SyncNotifyActive(), false);
