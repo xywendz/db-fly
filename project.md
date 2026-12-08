@@ -57,6 +57,7 @@ db-fly 是一个**模块化、多数据库、跨平台**的数据库客户端：
 
 **连接与元数据**
 - 连接配置 CRUD、连通性测试、分组/颜色/只读/超时/TLS/附加参数；类型下拉由 provider 注册中心动态生成。
+- 连接分组管理（见第 8 章）：分组可新建/重命名/删除/排序，连接可拖放或右键移入分组；**未分组连接直接显示在根层级**，不额外套一层"未分组"节点。
 - 树形浏览：连接 → 数据库 →（SQL Server / PG 的 schema）→ 表/视图/集合；Redis 为连接 → `dbN` → 键。
 - 对象详情：字段、索引、外键、建表 DDL / 集合定义 / Redis 键类型与 TTL。
 
@@ -608,6 +609,7 @@ dbctl conn add --name pg --kind postgresql --host 127.0.0.1 --user postgres --da
 dbctl conn add --name ora --kind oracle --host 127.0.0.1 --user scott --params service=XEPDB1
 dbctl conn add --name lite --kind sqlite --host D:/data/app.db
 dbctl conn add --name cache --kind redis --host 127.0.0.1 --database db0
+dbctl conn add --name prod --kind mysql --host 10.0.0.5 --group 生产环境   # --group 留空即未分组；省略则保留原分组
 dbctl conn list
 dbctl conn test dev
 dbctl conn rm dev
@@ -1043,3 +1045,114 @@ REST 响应解析 `error.type` / `error.reason` / `status`：`401/403 → CodeAu
 - `internal/provider/elasticsearch/es_test.go` 用 `httptest.Server` 模拟 ES REST API，覆盖：命名映射与校验、DSL 组装（条件/排序/分页/包装对象）、`$bulk` NDJSON 生成与响应错误、esCommand 编解码、mapping→ColumnInfo、文档→列式投影与 `Document()`、连接认证头与 TLS 参数、创建库/集合脚本与 `Apply` 的完整往返。不依赖真实 ES，可进 CI。
 - 验收命令：`go build ./... && go vet ./... && go test ./...`，`npm run typecheck && npm run build`（等价于 `./build/verify.ps1`）。
 - 手工验收（需真实 ES 7/8/9）：新建连接 → 版本显示 → 资源树出现命名空间与索引 → 新建模板/索引 → CSV 与 NDJSON 导入 → DSL 查询 → JSON 树 → NDJSON / Bulk 导出 → 再导入回放。
+
+## 8. 连接分组管理业务设计
+
+### 8.1 目标与范围
+
+把左侧资源管理器从"平铺连接列表"升级为"**分组 + 未分组直挂**"的两层结构：
+
+| 目标 | 说明 |
+| --- | --- |
+| 分组是展示组织 | 分组只影响资源管理器的呈现顺序，不参与连接语义：不改变连接 ID、凭证键（`conn:<id>`）、会话缓存键、审计记录与 CLI 解析规则。 |
+| 未分组直挂 | **连接可以不属于任何分组，此时直接显示在根层级**——不引入"未分组"伪节点，未建分组的用户看到的列表与改造前完全一致。 |
+| 显式管理 | 分组的生命周期由用户显式控制：新建、重命名、删除、上移/下移；连接与分组是"引用"关系，两侧操作互不隐式删除对方。 |
+| 复用既有模型 | 沿用收藏目录（`SavedQuery.Folder` + `SavedFolders`）的成熟范式：**名称即引用键**，不引入分组 ID，迁移与实现成本最低。 |
+
+不在本次范围：多级嵌套分组、分组级连接属性继承、分组排序持久化到云端、按分组批量执行 SQL。
+
+### 8.2 领域模型
+
+| 位置 | 字段 | 语义 |
+| --- | --- | --- |
+| `config.Config` | `ConnectionGroups []string`（`json:"connection_groups,omitempty"`） | 分组名称的**有序列表**，顺序即资源管理器展示顺序。 |
+| `domain.ConnectionConfig` | `Group string`（`json:"group,omitempty"`，已存在） | 连接所属分组名；空字符串表示未分组。 |
+
+**不变量**
+
+1. 分组名 `trim` 后非空、按字符计数 ≤ 40、全局唯一（大小写敏感）。
+2. 有序列表中不出现重复名称。
+3. 连接引用的分组名必须出现在列表中：读取时补齐（兼容旧配置），写入时登记。
+4. 删除分组**不删除连接**：组内连接回落为未分组（与"删除收藏目录→收藏移回根目录"一致）。
+5. 删除连接**不删除分组**：空分组保留，便于继续往里放连接。
+6. 分组重命名必须原子迁移组内连接，否则会出现"孤儿分组"。
+
+### 8.3 持久化与兼容
+
+- `~/.db-fly/config.json` 新增可选字段 `connection_groups`；不提升 `version`，旧版本读到未知字段会忽略，新版本读到缺失字段时按连接补齐，双向可降级。
+- `CollectConnectionGroups` 的计算规则：**显式列表决定顺序在前**，随后追加"连接上引用但未登记"的分组（按名称排序），因此改造前已经填过 `group` 的连接无需迁移脚本即可显示在分组中。
+- 分组折叠状态属于纯表现层偏好，写入 `localStorage`（`db-fly.tree.groups.v1`），不进入 `config.json`，避免 GUI/CLI 共享配置被 UI 状态污染。
+
+### 8.4 用例与接口
+
+业务用例位于 `internal/app/groups.go`，经 `internal/bridge` 暴露给 GUI（Wails 绑定）与 B/S（HTTP JSON-RPC 白名单）：
+
+| 用例 | 接口 | 语义与边界 |
+| --- | --- | --- |
+| 列出分组 | `ListConnectionGroups() ([]string, error)` | 返回有序、去重、已补齐的分组列表。 |
+| 新建分组 | `SaveConnectionGroup(name) ([]string, error)` | 幂等：同名视为已存在；新分组追加到末尾；校验名称与数量上限（100）。 |
+| 重命名分组 | `RenameConnectionGroup(old, new) ([]string, error)` | 旧名不存在 → `CodeNotFound`；新名已存在 → `CodeValidation`；成功后同步迁移组内连接的 `Group`。 |
+| 删除分组 | `DeleteConnectionGroup(name) ([]string, error)` | 组内连接 `Group` 置空（回落根层级），连接本身保留。 |
+| 排序分组 | `MoveConnectionGroup(name, delta) ([]string, error)` | `delta = -1 / +1`，越界返回当前列表（不报错），避免菜单项禁用态与竞态不一致。 |
+| 移动连接 | `SetConnectionGroup(nameOrID, group) (bool, error)` | `group` 为空表示移出分组；非空且不存在 → `CodeNotFound`（显式移动不隐式建组，防手滑生成脏分组）。 |
+| 保存连接 | `SaveConnection(...)`（既有） | `Group` 先 `trim` 再校验；非空时**自动登记**该分组，保证"在连接表单里填新分组名"也能落到列表。 |
+
+所有写操作走 `App.mutateConfig`（串行化"读取→修改→保存"），与连接、收藏的并发写互不覆盖；分组操作不触碰数据库连接，因此不建立会话、不写审计日志（连接的 `save_connection` / `remove_connection` 审计保持不变）。
+
+### 8.5 表现层设计
+
+**树结构**
+
+```
+资源管理器
+├── 📁 生产环境 (3)          ← 分组节点：可折叠，带连接数徽标
+│   ├── mysql-prod
+│   └── pg-prod
+├── 📁 测试环境 (1)
+│   └── mysql-test
+├── sqlite-local             ← 未分组连接：直接挂在根层级
+└── redis-dev
+```
+
+- 分组按 `ConnectionGroups` 顺序排列在前，未分组连接紧随其后；**两者都是根层节点，未分组连接没有包装层**。
+- 分组节点：单击折叠/展开，双击同样折叠（不打开页签），悬停显示 `＋（在此分组新建连接）` 与 `⋯（更多）`，右侧显示组内连接数。
+- 分组右键菜单：新建连接、重命名分组、上移、下移、删除分组（危险色，需确认）、复制名称。
+- 连接右键菜单新增「移动到分组」子菜单：`未分组` + 全部分组，当前所属项带勾选标记；与右键菜单既有分组顺序（刷新→新建→数据→管理→危险→复制）保持一致，插在"编辑连接"之前。
+- 拖放：连接节点 `draggable`，拖到分组节点即移入（目标分组高亮），拖到树空白区即移出分组；分组节点不接受分组拖放，顺序调整只用菜单，避免与"移入"手势冲突。
+- 搜索：全局搜索时**忽略分组层级**，把所有命中的连接扁平展示（与既有"搜索即全展开"的行为一致），分组节点仅在无搜索词时出现。
+- 空态：无连接时仍显示引导卡片；空分组保留在树中（显示 `0`），便于拖放目标可见。
+
+**连接对话框**：分组从自由文本改为下拉（`未分组` + 已有分组 + 「新建分组…」），避免拼写差异产生同名不同义的分组；保存时后端兜底登记。
+
+**CLI**：`dbctl conn add --group <name>` 设置分组（未显式指定时保留原分组），`dbctl conn list` 增加 `GROUP` 列，保证 GUI 与 CLI 对同一份配置的认知一致。
+
+### 8.6 文件级改动清单
+
+**后端**
+
+| 文件 | 改动 |
+| --- | --- |
+| `internal/platform/config/store.go` | `Config.ConnectionGroups`；`CollectConnectionGroups` / `EnsureConnectionGroups` / `HasConnectionGroup` / `AddConnectionGroup` / `RenameConnectionGroup` / `RemoveConnectionGroup` / `MoveConnectionGroup` / `SetConnectionGroup` / `CountConnectionGroup` |
+| `internal/app/groups.go`（新增） | 分组用例：名称校验（`trim`/长度/数量上限）、新建、重命名、删除、排序、移动连接 |
+| `internal/app/connection.go` | `SaveConnection` 归一化并自动登记 `Group` |
+| `internal/bridge/groups.go`（新增） | 6 个门面方法（含注释，供绑定生成） |
+| `internal/httpapi/rpc.go` | 白名单新增 6 个方法 |
+| `internal/cli/conn.go` | `--group` 标志、`conn list` 的 `GROUP` 列 |
+| `internal/platform/config/store_test.go` | 分组收集/补齐/重命名/删除/排序/移动的单元测试 |
+
+**前端**
+
+| 文件 | 改动 |
+| --- | --- |
+| `api/client.ts` | 6 个分组调用封装 |
+| `stores/workspace.ts` | `groups` 状态、`loadConnections` 同时拉取分组、`connsOf` / `ungrouped` 派生、分组动作（含失败提示与连接刷新） |
+| `components/ConnectionTree.vue` | 分组节点渲染、分组右键菜单、连接「移动到分组」子菜单、拖放、折叠持久化、搜索扁平化 |
+| `components/ConnectionDialog.vue` | 分组下拉 + 「新建分组…」 |
+| `components/ui/ContextMenu.vue`、`types/ui.ts` | `MenuItem.children` 子菜单支持（含窗口边界处理与高度滚动） |
+| `bindings/**/bridge/bridge.js` | 按既有生成风格补充 6 个方法（本机 wails3 版本生成的代码风格与仓库现有绑定差异较大，逐方法补充以保持 diff 最小；换版本后可用 `npm run generate:bindings` 整体重生成） |
+
+### 8.7 测试与验收
+
+- 单元测试覆盖 `config` 层分组函数：旧配置补齐、重命名迁移连接、删除分组回落未分组、上移/下移边界、重复名去重。
+- 验收命令：`go build ./... && go vet ./... && go test ./...` 与 `npm run typecheck && npm run build`（等价 `./build/verify.ps1`）。
+- 手工验收：新建两个分组 → 拖入/右键移入连接 → 折叠/展开 → 重命名（组内连接跟随）→ 上移/下移 → 删除分组（连接回落根层级且未被删除）→ 搜索时扁平命中 → 重启应用后顺序与折叠状态保持。

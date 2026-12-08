@@ -65,7 +65,7 @@
 
 <img src="docs/screenshots/connections.png" width="640" alt="新建连接：按数据库类型选择" />
 
-- 连接配置 CRUD、连通性测试、分组与颜色标记、只读开关、超时、TLS（含跳过校验）、附加参数
+- 连接配置 CRUD、连通性测试、**连接分组管理**（新建 / 重命名 / 删除 / 上移下移、拖拽或右键移入分组；**未分组连接直接显示在根层级**，不套"未分组"节点）、颜色标记、只读开关、超时、TLS（含跳过校验）、附加参数
 - 密码不写入配置文件，由系统凭证库注入
 - 类型下拉与功能菜单由后端能力注册表驱动，新增数据库只需实现模块，不动通用层
 
@@ -282,7 +282,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ./build/verify.ps1   # 等�
 | `tls_mode` | `false` / `true` / `skip-verify` |
 | `read_only` | 只读连接，拒绝所有写操作 |
 | `timeout_sec` | 连接 / 语句超时（默认 15 秒） |
-| `group` / `color` | 分组与颜色标记 |
+| `group` / `color` | 分组与颜色标记（`group` 引用 `connection_groups` 中的分组名；留空表示不属于任何分组） |
 | `params` | 各模块自有选项（JSON 字典） |
 
 ```jsonc

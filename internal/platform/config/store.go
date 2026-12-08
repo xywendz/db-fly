@@ -60,6 +60,10 @@ type Config struct {
 	Version     int                       `json:"version"`
 	Connections []domain.ConnectionConfig `json:"connections"`
 	Preferences Preferences               `json:"preferences"`
+	// ConnectionGroups 是连接分组的有序名称列表，顺序即资源管理器展示顺序。
+	// 连接通过 ConnectionConfig.Group 引用分组名；空值表示不属于任何分组（直接显示在根层级）。
+	// 旧配置中仅由连接引用的分组会在读取时自动补齐。
+	ConnectionGroups []string `json:"connection_groups,omitempty"`
 	// SavedFolders 是收藏目录；旧配置中仅由收藏引用的目录会在读取时自动补齐。
 	SavedFolders []string     `json:"saved_folders,omitempty"`
 	SavedQueries []SavedQuery `json:"saved_queries,omitempty"`
@@ -314,6 +318,161 @@ func RemoveConnection(cfg *Config, id string) bool {
 		}
 	}
 	return false
+}
+
+// ===== 连接分组 =====
+
+// CollectConnectionGroups 返回有序、去重的连接分组列表。
+// 显式列表决定顺序；连接上引用但未登记的分组（改造前的旧配置）按名称排序追加到末尾，
+// 使旧配置无需迁移脚本即可获得分组视图。
+func CollectConnectionGroups(cfg *Config) []string {
+	out := make([]string, 0, len(cfg.ConnectionGroups))
+	seen := make(map[string]struct{}, cap(out))
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, name := range cfg.ConnectionGroups {
+		add(name)
+	}
+	var implicit []string
+	for _, c := range cfg.Connections {
+		name := strings.TrimSpace(c.Group)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		implicit = append(implicit, name)
+	}
+	sort.Strings(implicit)
+	for _, name := range implicit {
+		add(name)
+	}
+	return out
+}
+
+// EnsureConnectionGroups 把旧配置中隐含的分组写回分组列表。
+func EnsureConnectionGroups(cfg *Config) {
+	cfg.ConnectionGroups = CollectConnectionGroups(cfg)
+}
+
+// HasConnectionGroup 判断分组是否存在（调用前应先 EnsureConnectionGroups）。
+func HasConnectionGroup(cfg *Config, name string) bool {
+	for _, g := range cfg.ConnectionGroups {
+		if g == name {
+			return true
+		}
+	}
+	return false
+}
+
+// AddConnectionGroup 追加分组到列表末尾；已存在时不重复添加。
+func AddConnectionGroup(cfg *Config, name string) bool {
+	if HasConnectionGroup(cfg, name) {
+		return false
+	}
+	cfg.ConnectionGroups = append(cfg.ConnectionGroups, name)
+	return true
+}
+
+// RenameConnectionGroup 重命名分组，并把组内连接的引用迁移到新名称。
+// 旧名不存在时返回 false；新名已存在时不做任何修改，避免两个分组被合并。
+func RenameConnectionGroup(cfg *Config, oldName, newName string) bool {
+	if oldName == newName || HasConnectionGroup(cfg, newName) {
+		return false
+	}
+	found := false
+	for i := range cfg.ConnectionGroups {
+		if cfg.ConnectionGroups[i] == oldName {
+			cfg.ConnectionGroups[i] = newName
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	for i := range cfg.Connections {
+		if cfg.Connections[i].Group == oldName {
+			cfg.Connections[i].Group = newName
+		}
+	}
+	return true
+}
+
+// RemoveConnectionGroup 删除分组，并把组内连接回落为「未分组」（连接本身保留）。
+func RemoveConnectionGroup(cfg *Config, name string) bool {
+	found := false
+	kept := cfg.ConnectionGroups[:0]
+	for _, g := range cfg.ConnectionGroups {
+		if g == name {
+			found = true
+			continue
+		}
+		kept = append(kept, g)
+	}
+	cfg.ConnectionGroups = kept
+	if !found {
+		return false
+	}
+	for i := range cfg.Connections {
+		if cfg.Connections[i].Group == name {
+			cfg.Connections[i].Group = ""
+		}
+	}
+	return true
+}
+
+// MoveConnectionGroup 把分组在列表中上移（delta<0）或下移（delta>0）。
+// 越界或分组不存在时返回 false，调用方据此刷新为最新顺序。
+func MoveConnectionGroup(cfg *Config, name string, delta int) bool {
+	idx := -1
+	for i, g := range cfg.ConnectionGroups {
+		if g == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	target := idx + delta
+	if target < 0 || target >= len(cfg.ConnectionGroups) {
+		return false
+	}
+	cfg.ConnectionGroups[idx], cfg.ConnectionGroups[target] = cfg.ConnectionGroups[target], cfg.ConnectionGroups[idx]
+	return true
+}
+
+// SetConnectionGroup 把指定连接移入分组；group 为空表示移出分组。
+func SetConnectionGroup(cfg *Config, id, group string) bool {
+	for i := range cfg.Connections {
+		if cfg.Connections[i].ID == id {
+			cfg.Connections[i].Group = group
+			return true
+		}
+	}
+	return false
+}
+
+// CountConnectionGroup 返回分组内的连接数量。
+func CountConnectionGroup(cfg *Config, name string) int {
+	n := 0
+	for _, c := range cfg.Connections {
+		if c.Group == name {
+			n++
+		}
+	}
+	return n
 }
 
 // CollectSavedFolders 返回去重排序后的目录列表，包含旧配置中仅由收藏引用的目录。

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xywendz/db-fly/internal/domain"
 )
 
 func TestSavedQueryAndHistoryPersistence(t *testing.T) {
@@ -175,5 +177,119 @@ func TestDefaultDirMigratesLegacy(t *testing.T) {
 	}
 	if dir != want {
 		t.Fatalf("新目录存在时应保持不变: got %q want %q", dir, want)
+	}
+}
+
+func TestCollectConnectionGroupsBackfillsLegacy(t *testing.T) {
+	cfg := Default()
+	// 显式列表决定顺序；连接上引用但未登记的分组按名称排序追加。
+	cfg.ConnectionGroups = []string{"生产", "  ", "生产"}
+	cfg.Connections = []domain.ConnectionConfig{
+		{ID: "a", Name: "a", Group: "测试"},
+		{ID: "b", Name: "b", Group: "生产"},
+		{ID: "c", Name: "c"},
+		{ID: "d", Name: "d", Group: "预发"},
+	}
+	got := CollectConnectionGroups(cfg)
+	want := []string{"生产", "测试", "预发"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("分组收集错误: got %v want %v", got, want)
+	}
+}
+
+func TestConnectionGroupMutations(t *testing.T) {
+	cfg := Default()
+	cfg.Connections = []domain.ConnectionConfig{
+		{ID: "a", Name: "a", Group: "生产"},
+		{ID: "b", Name: "b", Group: "生产"},
+		{ID: "c", Name: "c"},
+	}
+	EnsureConnectionGroups(cfg)
+	if !HasConnectionGroup(cfg, "生产") {
+		t.Fatalf("应补齐连接引用的分组: %v", cfg.ConnectionGroups)
+	}
+	if AddConnectionGroup(cfg, "生产") {
+		t.Fatal("重复添加分组应返回 false")
+	}
+	if !AddConnectionGroup(cfg, "测试") {
+		t.Fatal("新增分组失败")
+	}
+	if len(cfg.ConnectionGroups) != 2 {
+		t.Fatalf("分组数量错误: %v", cfg.ConnectionGroups)
+	}
+
+	// 重命名：组内连接跟随；目标名已存在时拒绝。
+	if RenameConnectionGroup(cfg, "生产", "测试") {
+		t.Fatal("重命名到已存在的分组应失败")
+	}
+	if !RenameConnectionGroup(cfg, "生产", "线上") {
+		t.Fatal("重命名分组失败")
+	}
+	if cfg.Connections[0].Group != "线上" || cfg.Connections[1].Group != "线上" {
+		t.Fatalf("组内连接未跟随重命名: %+v", cfg.Connections)
+	}
+	if !HasConnectionGroup(cfg, "线上") || HasConnectionGroup(cfg, "生产") {
+		t.Fatalf("分组列表未更新: %v", cfg.ConnectionGroups)
+	}
+
+	// 排序：上移 / 下移与越界。
+	if !MoveConnectionGroup(cfg, "测试", -1) || cfg.ConnectionGroups[0] != "测试" {
+		t.Fatalf("上移失败: %v", cfg.ConnectionGroups)
+	}
+	if MoveConnectionGroup(cfg, "测试", -1) {
+		t.Fatal("越界上移应返回 false")
+	}
+	if !MoveConnectionGroup(cfg, "测试", 1) || cfg.ConnectionGroups[1] != "测试" {
+		t.Fatalf("下移失败: %v", cfg.ConnectionGroups)
+	}
+
+	// 移动连接：空分组名表示移出分组。
+	if !SetConnectionGroup(cfg, "a", "") || cfg.Connections[0].Group != "" {
+		t.Fatal("移出分组失败")
+	}
+	if CountConnectionGroup(cfg, "线上") != 1 {
+		t.Fatalf("分组计数错误: %d", CountConnectionGroup(cfg, "线上"))
+	}
+
+	// 删除分组：连接回落为未分组，连接本身保留。
+	if !RemoveConnectionGroup(cfg, "线上") {
+		t.Fatal("删除分组失败")
+	}
+	if cfg.Connections[1].Group != "" {
+		t.Fatalf("删除分组后连接应回落为未分组: %+v", cfg.Connections[1])
+	}
+	if len(cfg.Connections) != 3 {
+		t.Fatalf("删除分组不应删除连接: %d", len(cfg.Connections))
+	}
+	if RemoveConnectionGroup(cfg, "线上") {
+		t.Fatal("重复删除分组应返回 false")
+	}
+}
+
+func TestConnectionGroupsPersistence(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	AddConnectionGroup(cfg, "生产环境")
+	UpsertConnection(cfg, domain.ConnectionConfig{ID: "c1", Name: "c1", Group: "生产环境"})
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.ConnectionGroups) != 1 || reloaded.ConnectionGroups[0] != "生产环境" {
+		t.Fatalf("分组未持久化: %v", reloaded.ConnectionGroups)
+	}
+	if reloaded.Connections[0].Group != "生产环境" {
+		t.Fatalf("连接的所属分组未持久化: %+v", reloaded.Connections[0])
 	}
 }

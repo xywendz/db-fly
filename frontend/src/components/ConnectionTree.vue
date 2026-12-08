@@ -10,7 +10,8 @@ import ContextMenu from "./ui/ContextMenu.vue";
 
 const store = useWorkspace();
 const emit = defineEmits<{
-  (e: "edit-conn", c: ConnectionConfig | null): void;
+  // group 非空表示「在该分组内新建连接」，仅对新建生效（编辑时忽略）。
+  (e: "edit-conn", c: ConnectionConfig | null, group?: string): void;
 }>();
 
 const expandedConns = ref<Record<string, boolean>>({});
@@ -160,6 +161,228 @@ function objectCount(conn: string, db: string): number | null {
   return cached ? cached.length : null;
 }
 
+// ===== 连接分组 =====
+
+// 分组折叠状态属于纯表现层偏好：存 localStorage，不写入 config.json（GUI/CLI 共享配置不应被 UI 状态污染）。
+const GROUP_OPEN_KEY = "db-fly.tree.groups.v1";
+const expandedGroups = ref<Record<string, boolean>>(readGroupOpen());
+
+function readGroupOpen(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(GROUP_OPEN_KEY);
+    if (raw) return JSON.parse(raw) as Record<string, boolean>;
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+  return {};
+}
+
+function persistGroupOpen() {
+  try {
+    localStorage.setItem(GROUP_OPEN_KEY, JSON.stringify(expandedGroups.value));
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 分组默认展开；搜索时强制展开，保证命中的连接可见。 */
+function groupOpen(name: string) {
+  return q.value ? true : expandedGroups.value[name] !== false;
+}
+
+function toggleGroup(name: string) {
+  selectedKey.value = `g:${name}`;
+  expandedGroups.value[name] = !groupOpen(name);
+  persistGroupOpen();
+}
+
+/** 树行：分组行只有 group，连接行只有 conn；inGroup 决定连接是否缩进在分组内。 */
+interface TreeRow {
+  key: string;
+  group?: string;
+  conn?: ConnectionConfig;
+  inGroup?: boolean;
+}
+
+/**
+ * 把「分组 → 组内连接 → 未分组连接」摊平为一个有序行列表。
+ * 单模板同时渲染分组行与连接行，避免连接子树（库/对象）在分组内外维护两份副本。
+ * 未分组连接直接出现在根层级，不套"未分组"节点。
+ */
+const rows = computed<TreeRow[]>(() => {
+  const out: TreeRow[] = [];
+  if (q.value) {
+    // 搜索时忽略分组层级：命中的连接扁平展示（与"搜索即全展开"的既有行为一致）。
+    for (const c of visibleConns()) out.push({ key: `c:${c.name}`, conn: c });
+    return out;
+  }
+  for (const g of store.groups) {
+    out.push({ key: `g:${g}`, group: g });
+    if (!groupOpen(g)) continue;
+    for (const c of store.connsOf(g)) out.push({ key: `c:${c.name}`, conn: c, inGroup: true });
+  }
+  for (const c of store.ungroupedConns) out.push({ key: `c:${c.name}`, conn: c });
+  return out;
+});
+
+async function promptNewGroup() {
+  const name = await store.promptText({
+    title: "新建分组",
+    message: "分组只影响资源管理器的展示顺序，不会影响连接本身；未分组的连接直接显示在根层级。",
+    label: "分组名称",
+    confirmText: "创建",
+  });
+  if (!name) return;
+  try {
+    await store.createGroup(name);
+    expandedGroups.value[name.trim()] = true;
+    persistGroupOpen();
+    store.notify(`已创建分组 ${name.trim()}`, "ok", 2200);
+  } catch (e: any) {
+    store.setStatus(e?.message ?? "创建分组失败", "error");
+  }
+}
+
+async function renameGroup(name: string) {
+  const next = await store.promptText({
+    title: `重命名分组 ${name}`,
+    message: "组内连接会跟随迁移到新名称，连接本身不受影响。",
+    label: "新名称",
+    value: name,
+    confirmText: "重命名",
+  });
+  if (!next || next.trim() === name) return;
+  try {
+    await store.renameGroup(name, next.trim());
+    store.setStatus(`分组已重命名为 ${next.trim()}`, "ok");
+  } catch (e: any) {
+    store.setStatus(e?.message ?? "重命名分组失败", "error");
+  }
+}
+
+async function removeGroup(name: string) {
+  const count = store.connsOf(name).length;
+  const ok = await store.confirm({
+    title: "删除分组",
+    message: count
+      ? `分组「${name}」中的 ${count} 个连接不会被删除，将回到根层级直接显示。`
+      : `分组「${name}」为空，删除后可从"新建分组"重新创建。`,
+    confirmText: "删除分组",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await store.deleteGroup(name);
+    store.setStatus(`已删除分组 ${name}`, "ok");
+  } catch (e: any) {
+    store.setStatus(e?.message ?? "删除分组失败", "error");
+  }
+}
+
+async function moveGroupOrder(name: string, delta: number) {
+  try {
+    await store.moveGroup(name, delta);
+  } catch (e: any) {
+    store.setStatus(e?.message ?? "调整分组顺序失败", "error");
+  }
+}
+
+/** 把连接移入分组；group 为空表示移出分组（回到根层级）。 */
+async function moveConn(c: ConnectionConfig, group: string) {
+  if ((c.group ?? "") === group) return;
+  try {
+    await store.moveConnToGroup(c.name, group);
+    if (group) {
+      // 移入后展开目标分组，让用户立刻看到连接落位。
+      expandedGroups.value[group] = true;
+      persistGroupOpen();
+    }
+    store.notify(group ? `已将 ${c.name} 移入分组 ${group}` : `已将 ${c.name} 移出分组`, "ok", 2200);
+  } catch (e: any) {
+    store.setStatus(e?.message ?? "移动连接失败", "error");
+  }
+}
+
+// ---- 拖放：连接拖到分组节点即移入，拖到树空白区即移出分组 ----
+const draggingConn = ref("");
+const dropGroup = ref("");
+
+function onConnDragStart(e: DragEvent, c: ConnectionConfig) {
+  draggingConn.value = c.name;
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", c.name);
+  }
+}
+function onDragEnd() {
+  draggingConn.value = "";
+  dropGroup.value = "";
+}
+function onRootDragOver() {
+  if (!draggingConn.value) return;
+  // 空白区是"移出分组"的落点，因此不显示任何分组高亮。
+  dropGroup.value = "";
+}
+function onGroupDragOver(e: DragEvent, group: string) {
+  if (!draggingConn.value) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+  dropGroup.value = group;
+}
+function onGroupDrop(e: DragEvent, group: string) {
+  const name = draggingConn.value || e.dataTransfer?.getData("text/plain") || "";
+  dropGroup.value = "";
+  draggingConn.value = "";
+  const c = store.connections.find((x) => x.name === name);
+  if (c) void moveConn(c, group);
+}
+function onRootDrop(e: DragEvent) {
+  const name = draggingConn.value || e.dataTransfer?.getData("text/plain") || "";
+  dropGroup.value = "";
+  draggingConn.value = "";
+  // 只有"落在树空白区"才表示移出分组；落在某个节点（如另一条连接）上不改变分组。
+  const el = e.target as HTMLElement | null;
+  if (el?.closest?.(".tree-node")) return;
+  const c = store.connections.find((x) => x.name === name);
+  if (c) void moveConn(c, "");
+}
+
+/** 分组右键菜单：与连接/库菜单保持同一分组顺序（新建 → 管理 → 危险）。 */
+function menuGroup(e: MouseEvent, name: string) {
+  selectedKey.value = `g:${name}`;
+  const idx = store.groups.indexOf(name);
+  const first = store.connsOf(name)[0]?.name;
+  const items: MenuItem[] = [];
+
+  appendMenuGroup(items, [
+    { label: "在此分组新建连接", icon: "plus", action: () => emit("edit-conn", null, name) },
+    {
+      label: "新建查询",
+      icon: "terminal",
+      disabled: !first,
+      action: () => first && store.openQueryTab(first),
+    },
+  ]);
+
+  appendMenuGroup(items, [
+    { label: "重命名分组", icon: "edit", action: () => renameGroup(name) },
+    { label: "上移", icon: "arrow-up", disabled: idx <= 0, action: () => moveGroupOrder(name, -1) },
+    {
+      label: "下移",
+      icon: "arrow-down",
+      disabled: idx < 0 || idx >= store.groups.length - 1,
+      action: () => moveGroupOrder(name, 1),
+    },
+  ]);
+
+  appendMenuGroup(items, [
+    { label: "删除分组", icon: "trash", danger: true, action: () => removeGroup(name) },
+  ]);
+
+  appendMenuGroup(items, [{ label: "复制名称", icon: "copy", action: () => copyName(name) }]);
+  openMenu(e, items);
+}
+
 /** 展开连接后后台补齐各库对象数量；限制库数与并发，避免元数据风暴。 */
 async function preloadObjectCounts(conn: string) {
   if (connKind(conn) === "redis") return;
@@ -223,6 +446,11 @@ function onDbDblClick(conn: string, db: string) {
 function collapseAll() {
   expandedConns.value = {};
   expandedDbs.value = {};
+  // 「全部折叠」同时折叠分组，避免只折叠连接而分组仍然铺开。
+  const next: Record<string, boolean> = {};
+  for (const g of store.groups) next[g] = false;
+  expandedGroups.value = next;
+  persistGroupOpen();
 }
 async function refreshAll() {
   store.invalidateAll();
@@ -671,7 +899,15 @@ async function menuConn(e: MouseEvent, c: ConnectionConfig) {
     { label: "导出数据", icon: "download", action: () => store.openExportTab(c.name, db, "") },
   ]);
 
+  // 分组：把连接移入/移出分组。未分组项排在最前，当前所属分组带勾选标记。
+  const groupItems: MenuItem[] = [
+    { label: "未分组", icon: !c.group ? "check" : undefined, action: () => moveConn(c, "") },
+  ];
+  for (const g of store.groups) {
+    groupItems.push({ label: g, icon: c.group === g ? "check" : undefined, action: () => moveConn(c, g) });
+  }
   appendMenuGroup(items, [
+    { label: "移动到分组", icon: "folder", children: groupItems },
     { label: "编辑连接", icon: "edit", action: () => emit("edit-conn", c) },
   ]);
 
@@ -899,6 +1135,9 @@ function objIcon(o: ObjectInfo) {
         {{ store.openConns.length }}/{{ store.connections.length }}
       </span>
       <span class="grow"></span>
+      <button class="btn btn-icon" title="新建分组" @click="promptNewGroup">
+        <Icon name="folder" :size="14" />
+      </button>
       <button class="btn btn-icon" title="新建连接" @click="$emit('edit-conn', null)">
         <Icon name="plus" :size="14" />
       </button>
@@ -921,146 +1160,180 @@ function objIcon(o: ObjectInfo) {
       </button>
     </div>
 
-    <div class="tree-list scroll">
-      <template v-for="c in visibleConns()" :key="c.name">
+    <div
+      class="tree-list scroll"
+      @dragover.prevent="onRootDragOver"
+      @drop.prevent="onRootDrop"
+    >
+      <template v-for="{ group, conn: c, inGroup } in rows" :key="group ? `g:${group}` : `c:${c?.name}`">
+        <!-- 分组节点：连接数徽标；把连接拖到分组节点上即移入该分组 -->
         <div
-          class="tree-node"
-          :class="{ selected: selectedKey === `c:${c.name}` || store.activeConn === c.name }"
-          @click="toggleConn(c)"
-          @contextmenu.prevent="menuConn($event, c)"
+          v-if="group"
+          class="tree-node group"
+          :class="{ selected: selectedKey === `g:${group}`, 'drop-target': dropGroup === group }"
+          @click="toggleGroup(group)"
+          @contextmenu.prevent="menuGroup($event, group)"
+          @dragover.stop.prevent="onGroupDragOver($event, group)"
+          @drop.stop.prevent="onGroupDrop($event, group)"
         >
-          <span class="caret">{{ connOpen(c.name) ? "▾" : "▸" }}</span>
-          <span
-            class="status-dot"
-            :class="store.openConns.includes(c.name) ? 'on' : store.connStatus[c.name] === 'err' ? 'err' : ''"
-            :title="store.openConns.includes(c.name) ? '已连接（会话已建立）' : (store.connStatus[c.name] === 'err' ? '连接异常' : '未建立会话')"
-          ></span>
-          <Icon :name="kindIcon[c.kind] || 'database'" :size="14" />
-          <span class="label" :title="c.name">{{ c.name }}</span>
+          <span class="caret">{{ groupOpen(group) ? "▾" : "▸" }}</span>
+          <Icon name="folder" :size="14" style="color: var(--accent-hover)" />
+          <span class="label" :title="group">{{ group }}</span>
           <span class="node-actions">
-            <button class="btn-icon" style="width: 20px; height: 20px"
-              :title="connKind(c.name) === 'elasticsearch' ? '新建索引' : '新建数据库'"
-              @click.stop="connPrimaryAction(c)">
+            <button class="btn-icon" style="width: 20px; height: 20px" title="在此分组新建连接" @click.stop="emit('edit-conn', null, group)">
               <Icon name="plus" :size="13" />
             </button>
-            <button class="btn-icon" style="width: 20px; height: 20px" title="新建查询" @click.stop="store.openQueryTab(c.name)">
-              <Icon name="terminal" :size="13" />
-            </button>
-            <button class="btn-icon" style="width: 20px; height: 20px" title="更多操作" @click.stop="menuConn($event, c)">
+            <button class="btn-icon" style="width: 20px; height: 20px" title="更多操作" @click.stop="menuGroup($event, group)">
               <Icon name="more" :size="13" />
             </button>
           </span>
-          <span class="badge" :class="kindBadge[c.kind]">{{ c.kind }}</span>
+          <span class="count-badge">{{ store.connsOf(group).length }}</span>
         </div>
 
-        <div v-if="connOpen(c.name)" class="tree-children">
-          <div v-if="loadingConns[c.name]" class="loading-line" style="padding: 4px 8px">
-            <span class="spinner"></span> 正在读取数据库…
-          </div>
-          <template v-for="db in visibleDbs(c.name)" :key="db.name">
-            <div
-              class="tree-node"
-              :class="{ selected: selectedKey === `d:${c.name}|${db.name}` }"
-              @click="toggleDb(c.name, db.name)"
-              @dblclick="onDbDblClick(c.name, db.name)"
-              @contextmenu.prevent="menuDb($event, c.name, db.name)"
-            >
-              <span class="caret">{{ dbOpen(c.name, db.name) ? "▾" : "▸" }}</span>
-              <Icon name="folder" :size="14" style="color: var(--warn)" />
-              <span class="label" :title="db.name">{{ db.name }}</span>
-              <span class="node-actions">
-                <button
-                  v-if="connKind(c.name) !== 'redis'"
-                  class="btn-icon"
-                  :class="{ active: hasDbFilter(c.name, db.name) || activeFilterKey === filterKey(c.name, db.name) }"
-                  style="width: 20px; height: 20px"
-                  :title="`过滤${objectLabel(c.name)}名（模糊搜索）`"
-                  @click.stop="toggleDbFilter(c.name, db.name)"
-                >
-                  <Icon name="filter" :size="12" />
-                </button>
-                <button class="btn-icon" style="width: 20px; height: 20px" :title="connKind(c.name) === 'redis' ? '新建 key' : connKind(c.name) === 'mongodb' ? '新建集合' : connKind(c.name) === 'elasticsearch' ? '新建索引' : '新建表'" @click.stop="connKind(c.name) === 'redis' ? store.openRedisKeyTab(c.name, db.name, '') : connKind(c.name) === 'mongodb' ? store.openMongoCollectionTab(c.name, db.name, '') : connKind(c.name) === 'elasticsearch' ? store.openESIndexTab(c.name, db.name, '') : store.openDesignerTab(c.name, db.name)">
-                  <Icon name="plus" :size="13" />
-                </button>
-                <button class="btn-icon" style="width: 20px; height: 20px" title="执行查询（打开查询页并选中此库）" @click.stop="store.openQueryTab(c.name, db.name)">
-                  <Icon name="terminal" :size="12" />
-                </button>
-                <button class="btn-icon" style="width: 20px; height: 20px" title="更多操作" @click.stop="menuDb($event, c.name, db.name)">
-                  <Icon name="more" :size="13" />
-                </button>
-              </span>
-              <span
-                v-if="objectCount(c.name, db.name) !== null && connKind(c.name) !== 'redis'"
-                class="count-badge"
-                :title="`共 ${objectCount(c.name, db.name)} 个${objectLabel(c.name)}`"
-              >{{ objectCount(c.name, db.name) }}</span>
-            </div>
-            <div
-              v-if="activeFilterKey === filterKey(c.name, db.name) || hasDbFilter(c.name, db.name)"
-              class="tree-db-filter"
-            >
-              <Icon name="search" :size="12" />
-              <input
-                :ref="(el) => bindFilterInput(filterKey(c.name, db.name), el)"
-                :value="dbFilter(c.name, db.name)"
-                :placeholder="`过滤${objectLabel(c.name)}名（模糊搜索）`"
-                @input="setDbFilter(c.name, db.name, ($event.target as HTMLInputElement).value)"
-                @keydown.esc.stop="clearDbFilter(c.name, db.name)"
-                @click.stop
-              />
-              <span v-if="hasDbFilter(c.name, db.name)" class="faint count">
-                {{ visibleObjs(c.name, db.name).length }}/{{ (store.objectsCache[store.cacheKey(c.name, db.name)] || []).length }}
-              </span>
-              <button class="btn btn-icon" style="width: 18px; height: 18px" title="清除过滤" @click.stop="clearDbFilter(c.name, db.name)">
-                <Icon name="close" :size="11" />
+        <!-- 连接节点：分组内缩进一层；未分组连接直接显示在根层级（不套"未分组"节点） -->
+        <template v-else-if="c">
+          <div
+            class="tree-node"
+            :class="{ selected: selectedKey === `c:${c.name}` || store.activeConn === c.name, 'in-group': inGroup }"
+            draggable="true"
+            @click="toggleConn(c)"
+            @contextmenu.prevent="menuConn($event, c)"
+            @dragstart="onConnDragStart($event, c)"
+            @dragend="onDragEnd"
+          >
+            <span class="caret">{{ connOpen(c.name) ? "▾" : "▸" }}</span>
+            <span
+              class="status-dot"
+              :class="store.openConns.includes(c.name) ? 'on' : store.connStatus[c.name] === 'err' ? 'err' : ''"
+              :title="store.openConns.includes(c.name) ? '已连接（会话已建立）' : (store.connStatus[c.name] === 'err' ? '连接异常' : '未建立会话')"
+            ></span>
+            <Icon :name="kindIcon[c.kind] || 'database'" :size="14" />
+            <span class="label" :title="c.name">{{ c.name }}</span>
+            <span class="node-actions">
+              <button class="btn-icon" style="width: 20px; height: 20px"
+                :title="connKind(c.name) === 'elasticsearch' ? '新建索引' : '新建数据库'"
+                @click.stop="connPrimaryAction(c)">
+                <Icon name="plus" :size="13" />
               </button>
+              <button class="btn-icon" style="width: 20px; height: 20px" title="新建查询" @click.stop="store.openQueryTab(c.name)">
+                <Icon name="terminal" :size="13" />
+              </button>
+              <button class="btn-icon" style="width: 20px; height: 20px" title="更多操作" @click.stop="menuConn($event, c)">
+                <Icon name="more" :size="13" />
+              </button>
+            </span>
+            <span class="badge" :class="kindBadge[c.kind]">{{ c.kind }}</span>
+          </div>
+
+          <div v-if="connOpen(c.name)" class="tree-children">
+            <div v-if="loadingConns[c.name]" class="loading-line" style="padding: 4px 8px">
+              <span class="spinner"></span> 正在读取数据库…
             </div>
-            <div v-if="dbOpen(c.name, db.name)" class="tree-children">
-              <div v-if="store.objectsLoading[store.cacheKey(c.name, db.name)]" class="loading-line" style="padding: 4px 8px">
-                <span class="spinner"></span> 正在读取对象…
-              </div>
+            <template v-for="db in visibleDbs(c.name)" :key="db.name">
               <div
-                v-for="o in visibleObjs(c.name, db.name)"
-                :key="o.name"
-                class="tree-node obj"
-                :class="{ selected: selectedKey === `o:${c.name}|${db.name}|${o.name}` }"
-                @click="selectObj(c.name, db.name, o)"
-                @dblclick="onObjDblClick(c.name, db.name, o)"
-                @contextmenu.prevent="menuObj($event, c.name, db.name, o)"
+                class="tree-node"
+                :class="{ selected: selectedKey === `d:${c.name}|${db.name}` }"
+                @click="toggleDb(c.name, db.name)"
+                @dblclick="onDbDblClick(c.name, db.name)"
+                @contextmenu.prevent="menuDb($event, c.name, db.name)"
               >
-                <Icon :name="objIcon(o)" :size="13" style="color: var(--text-dim)" />
-                <span class="label" :title="o.name">{{ o.name }}</span>
+                <span class="caret">{{ dbOpen(c.name, db.name) ? "▾" : "▸" }}</span>
+                <Icon name="folder" :size="14" style="color: var(--warn)" />
+                <span class="label" :title="db.name">{{ db.name }}</span>
                 <span class="node-actions">
-                  <button v-if="connKind(c.name) === 'redis'" class="btn-icon" style="width: 20px; height: 20px" title="打开" @click.stop="store.openRedisKeyTab(c.name, db.name, o.name)">
-                    <Icon name="key" :size="12" />
+                  <button
+                    v-if="connKind(c.name) !== 'redis'"
+                    class="btn-icon"
+                    :class="{ active: hasDbFilter(c.name, db.name) || activeFilterKey === filterKey(c.name, db.name) }"
+                    style="width: 20px; height: 20px"
+                    :title="`过滤${objectLabel(c.name)}名（模糊搜索）`"
+                    @click.stop="toggleDbFilter(c.name, db.name)"
+                  >
+                    <Icon name="filter" :size="12" />
                   </button>
-                  <button v-else-if="connKind(c.name) === 'mongodb'" class="btn-icon" style="width: 20px; height: 20px" title="浏览数据" @click.stop="store.openDataTab(c.name, objRef(db.name, o.name))">
-                    <Icon name="table" :size="12" />
+                  <button class="btn-icon" style="width: 20px; height: 20px" :title="connKind(c.name) === 'redis' ? '新建 key' : connKind(c.name) === 'mongodb' ? '新建集合' : connKind(c.name) === 'elasticsearch' ? '新建索引' : '新建表'" @click.stop="connKind(c.name) === 'redis' ? store.openRedisKeyTab(c.name, db.name, '') : connKind(c.name) === 'mongodb' ? store.openMongoCollectionTab(c.name, db.name, '') : connKind(c.name) === 'elasticsearch' ? store.openESIndexTab(c.name, db.name, '') : store.openDesignerTab(c.name, db.name)">
+                    <Icon name="plus" :size="13" />
                   </button>
-                  <button v-else class="btn-icon" style="width: 20px; height: 20px" title="浏览数据" @click.stop="store.openDataTab(c.name, objRef(db.name, o.name))">
-                    <Icon name="table" :size="12" />
+                  <button class="btn-icon" style="width: 20px; height: 20px" title="执行查询（打开查询页并选中此库）" @click.stop="store.openQueryTab(c.name, db.name)">
+                    <Icon name="terminal" :size="12" />
                   </button>
-                  <button v-if="connKind(c.name) === 'elasticsearch'" class="btn-icon" style="width: 20px; height: 20px" title="索引定义" @click.stop="store.openESIndexTab(c.name, db.name, o.name)">
-                    <Icon name="code" :size="12" />
-                  </button>
-                  <button v-if="connKind(c.name) === 'mongodb'" class="btn-icon" style="width: 20px; height: 20px" title="查看 / 修改结构" @click.stop="store.openMongoCollectionTab(c.name, db.name, o.name)">
-                    <Icon name="column" :size="12" />
-                  </button>
-                  <button v-else-if="connKind(c.name) !== 'redis'" class="btn-icon" style="width: 20px; height: 20px" title="查看结构" @click.stop="store.openStructureTab(c.name, objRef(db.name, o.name))">
-                    <Icon name="column" :size="12" />
+                  <button class="btn-icon" style="width: 20px; height: 20px" title="更多操作" @click.stop="menuDb($event, c.name, db.name)">
+                    <Icon name="more" :size="13" />
                   </button>
                 </span>
-                <span class="badge">{{ o.type }}</span>
+                <span
+                  v-if="objectCount(c.name, db.name) !== null && connKind(c.name) !== 'redis'"
+                  class="count-badge"
+                  :title="`共 ${objectCount(c.name, db.name)} 个${objectLabel(c.name)}`"
+                >{{ objectCount(c.name, db.name) }}</span>
               </div>
-              <div v-if="!visibleObjs(c.name, db.name).length && !store.objectsLoading[store.cacheKey(c.name, db.name)]" class="faint" style="padding: 4px 8px; font-size: 11px">
-                {{ connKind(c.name) === "redis" ? "双击数据库打开键搜索" : "暂无匹配对象" }}
+              <div
+                v-if="activeFilterKey === filterKey(c.name, db.name) || hasDbFilter(c.name, db.name)"
+                class="tree-db-filter"
+              >
+                <Icon name="search" :size="12" />
+                <input
+                  :ref="(el) => bindFilterInput(filterKey(c.name, db.name), el)"
+                  :value="dbFilter(c.name, db.name)"
+                  :placeholder="`过滤${objectLabel(c.name)}名（模糊搜索）`"
+                  @input="setDbFilter(c.name, db.name, ($event.target as HTMLInputElement).value)"
+                  @keydown.esc.stop="clearDbFilter(c.name, db.name)"
+                  @click.stop
+                />
+                <span v-if="hasDbFilter(c.name, db.name)" class="faint count">
+                  {{ visibleObjs(c.name, db.name).length }}/{{ (store.objectsCache[store.cacheKey(c.name, db.name)] || []).length }}
+                </span>
+                <button class="btn btn-icon" style="width: 18px; height: 18px" title="清除过滤" @click.stop="clearDbFilter(c.name, db.name)">
+                  <Icon name="close" :size="11" />
+                </button>
               </div>
+              <div v-if="dbOpen(c.name, db.name)" class="tree-children">
+                <div v-if="store.objectsLoading[store.cacheKey(c.name, db.name)]" class="loading-line" style="padding: 4px 8px">
+                  <span class="spinner"></span> 正在读取对象…
+                </div>
+                <div
+                  v-for="o in visibleObjs(c.name, db.name)"
+                  :key="o.name"
+                  class="tree-node obj"
+                  :class="{ selected: selectedKey === `o:${c.name}|${db.name}|${o.name}` }"
+                  @click="selectObj(c.name, db.name, o)"
+                  @dblclick="onObjDblClick(c.name, db.name, o)"
+                  @contextmenu.prevent="menuObj($event, c.name, db.name, o)"
+                >
+                  <Icon :name="objIcon(o)" :size="13" style="color: var(--text-dim)" />
+                  <span class="label" :title="o.name">{{ o.name }}</span>
+                  <span class="node-actions">
+                    <button v-if="connKind(c.name) === 'redis'" class="btn-icon" style="width: 20px; height: 20px" title="打开" @click.stop="store.openRedisKeyTab(c.name, db.name, o.name)">
+                      <Icon name="key" :size="12" />
+                    </button>
+                    <button v-else-if="connKind(c.name) === 'mongodb'" class="btn-icon" style="width: 20px; height: 20px" title="浏览数据" @click.stop="store.openDataTab(c.name, objRef(db.name, o.name))">
+                      <Icon name="table" :size="12" />
+                    </button>
+                    <button v-else class="btn-icon" style="width: 20px; height: 20px" title="浏览数据" @click.stop="store.openDataTab(c.name, objRef(db.name, o.name))">
+                      <Icon name="table" :size="12" />
+                    </button>
+                    <button v-if="connKind(c.name) === 'elasticsearch'" class="btn-icon" style="width: 20px; height: 20px" title="索引定义" @click.stop="store.openESIndexTab(c.name, db.name, o.name)">
+                      <Icon name="code" :size="12" />
+                    </button>
+                    <button v-if="connKind(c.name) === 'mongodb'" class="btn-icon" style="width: 20px; height: 20px" title="查看 / 修改结构" @click.stop="store.openMongoCollectionTab(c.name, db.name, o.name)">
+                      <Icon name="column" :size="12" />
+                    </button>
+                    <button v-else-if="connKind(c.name) !== 'redis'" class="btn-icon" style="width: 20px; height: 20px" title="查看结构" @click.stop="store.openStructureTab(c.name, objRef(db.name, o.name))">
+                      <Icon name="column" :size="12" />
+                    </button>
+                  </span>
+                  <span class="badge">{{ o.type }}</span>
+                </div>
+                <div v-if="!visibleObjs(c.name, db.name).length && !store.objectsLoading[store.cacheKey(c.name, db.name)]" class="faint" style="padding: 4px 8px; font-size: 11px">
+                  {{ connKind(c.name) === "redis" ? "双击数据库打开键搜索" : "暂无匹配对象" }}
+                </div>
+              </div>
+            </template>
+            <div v-if="!visibleDbs(c.name).length && !loadingConns[c.name]" class="faint" style="padding: 4px 8px; font-size: 11px">
+              暂无数据库
             </div>
-          </template>
-          <div v-if="!visibleDbs(c.name).length && !loadingConns[c.name]" class="faint" style="padding: 4px 8px; font-size: 11px">
-            暂无数据库
           </div>
-        </div>
+        </template>
       </template>
 
       <EmptyState
@@ -1075,7 +1348,7 @@ function objIcon(o: ObjectInfo) {
       </EmptyState>
     </div>
 
-    <div class="tree-foot faint">右键节点可查看更多操作 · 双击对象浏览数据</div>
+    <div class="tree-foot faint">右键查看更多 · 双击浏览 · 拖拽连接可移入分组</div>
 
     <ContextMenu :open="menu.open" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu.open = false" />
   </div>
@@ -1083,11 +1356,21 @@ function objIcon(o: ObjectInfo) {
 
 <style scoped>
 .tree-wrap { display: flex; flex-direction: column; height: 100%; background: var(--surface); }
-.tree-head { display: flex; align-items: center; gap: 2px; padding: 7px 8px; border-bottom: 1px solid var(--border); flex-shrink: 0; color: var(--text-dim); }
+.tree-head { display: flex; align-items: center; gap: 2px; padding: 7px 8px; border-bottom: 1px solid var(--border); flex-shrink: 0; color: var(--text-dim); overflow: hidden; }
+/* 头部按钮多了一个「新建分组」，收窄尺寸保证窄侧栏下不挤掉标题。 */
+.tree-head .btn-icon { width: 22px; height: 22px; padding: 0; }
+.tree-head > .row { white-space: nowrap; }
 .tree-search { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-bottom: 1px solid var(--border); flex-shrink: 0; color: var(--text-dim); }
 .tree-search input { background: transparent; border: 0; padding: 2px 0; box-shadow: none; }
 .tree-search input:focus { box-shadow: none; border: 0; }
 .tree-list { flex: 1; min-height: 0; padding: 5px; }
 .tree-foot { padding: 5px 9px; border-top: 1px solid var(--border); font-size: 10px; flex-shrink: 0; }
 .obj .label { font-size: 12px; }
+/* 分组节点：与库节点的黄色文件夹区分，分组用主题色并加粗，作为根层级的组织单元。 */
+.tree-node.group .label { font-weight: 600; }
+/* 分组内连接缩进一层，与「分组 → 连接 → 库」的层级关系一致。
+   缩进取 18px：既能看出层级，又尽量少占用名称空间（窄侧栏下名称不易被截断）。 */
+.tree-node.in-group { padding-left: 18px; }
+/* 拖放高亮：连接拖到分组节点上方时给出明确的落点反馈。 */
+.tree-node.drop-target { background: var(--accent-soft); outline: 1px dashed var(--accent); outline-offset: -1px; }
 </style>

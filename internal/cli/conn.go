@@ -36,10 +36,14 @@ func (c *cli) connListCmd() *cobra.Command {
 				return enc.Encode(list)
 			}
 			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "NAME\tKIND\tHOST\tPORT\tUSER\tDATABASE\tREADONLY")
+			fmt.Fprintln(tw, "NAME\tKIND\tHOST\tPORT\tUSER\tDATABASE\tGROUP\tREADONLY")
 			for _, x := range list {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\t%v\n",
-					x.Name, x.Kind, x.Host, x.Port, x.User, x.Database, x.ReadOnly)
+				group := x.Group
+				if group == "" {
+					group = "-"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%v\n",
+					x.Name, x.Kind, x.Host, x.Port, x.User, x.Database, group, x.ReadOnly)
 			}
 			return tw.Flush()
 		},
@@ -51,6 +55,7 @@ func (c *cli) connListCmd() *cobra.Command {
 func (c *cli) connAddCmd() *cobra.Command {
 	var (
 		name, kind, host, user, database, tlsMode, password, paramsText string
+		group                                                           string
 		port, timeout                                                   int
 		readOnly, passwordStdin                                         bool
 	)
@@ -85,6 +90,11 @@ func (c *cli) connAddCmd() *cobra.Command {
 					}
 				}
 			}
+			// 未显式指定 --group 时保留原有分组，避免更新连接时意外把连接移出分组；
+			// 显式传空串（--group ""）表示移出分组，回到资源管理器根层级。
+			if cmd.Flags().Changed("group") {
+				cfg.Group = group
+			}
 			saved, err := c.app.SaveConnection(cfg, pw, passwordStdin || password != "")
 			if err != nil {
 				return err
@@ -105,6 +115,7 @@ func (c *cli) connAddCmd() *cobra.Command {
 	cmd.Flags().StringVar(&paramsText, "params", "",
 		"附加参数 key=value，逗号分隔（如 oracle: service=XEPDB1；redis: username=acl；sqlite: file=./a.db）")
 	cmd.Flags().BoolVar(&readOnly, "read-only", false, "只读模式")
+	cmd.Flags().StringVar(&group, "group", "", "连接分组名（留空表示不属于任何分组；省略则保留原分组）")
 	cmd.Flags().StringVar(&password, "password", "", "密码（明文传参，仅建议测试环境）")
 	cmd.Flags().BoolVar(&passwordStdin, "password-stdin", false, "从标准输入第一行读取密码")
 	_ = cmd.MarkFlagRequired("name")

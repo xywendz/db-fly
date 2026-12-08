@@ -70,6 +70,15 @@ export function ConnectionCapabilities(conn) {
 }
 
 /**
+ * DeleteConnectionGroup 删除分组，组内连接回落为「未分组」（连接本身保留）。
+ * @param {string} name
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function DeleteConnectionGroup(name) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.DeleteConnectionGroup", name);
+}
+
+/**
  * DeleteSavedFolder 删除收藏目录并把其中收藏移回根目录。
  * @param {string} name
  * @returns {$CancellablePromise<string[] | null>}
@@ -174,6 +183,14 @@ export function KindCapabilities(kind) {
 }
 
 /**
+ * ListConnectionGroups 返回全部连接分组（按资源管理器展示顺序）。
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function ListConnectionGroups() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.ListConnectionGroups");
+}
+
+/**
  * ListConnections 返回全部连接定义（已剔除密码）。
  * @returns {$CancellablePromise<domain$0.ConnectionConfig[] | null>}
  */
@@ -250,6 +267,16 @@ export function ListSavedQueries() {
  */
 export function ListSchemas(conn, database) {
     return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.ListSchemas", conn, database);
+}
+
+/**
+ * MoveConnectionGroup 调整分组顺序：delta<0 上移，delta>0 下移。
+ * @param {string} name
+ * @param {number} delta
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function MoveConnectionGroup(name, delta) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.MoveConnectionGroup", name, delta);
 }
 
 /**
@@ -374,6 +401,16 @@ export function RemoveConnection(nameOrID) {
 }
 
 /**
+ * RenameConnectionGroup 重命名分组，并同步迁移组内连接的引用。
+ * @param {string} oldName
+ * @param {string} newName
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function RenameConnectionGroup(oldName, newName) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.RenameConnectionGroup", oldName, newName);
+}
+
+/**
  * RenameSavedFolder 重命名收藏目录并迁移其中的收藏。
  * @param {string} oldName
  * @param {string} newName
@@ -392,6 +429,15 @@ export function RenameSavedFolder(oldName, newName) {
  */
 export function SaveConnection(c, password, replacePassword) {
     return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SaveConnection", c, password, replacePassword);
+}
+
+/**
+ * SaveConnectionGroup 新建分组；同名分组视为已存在（幂等），返回最新分组列表。
+ * @param {string} name
+ * @returns {$CancellablePromise<string[] | null>}
+ */
+export function SaveConnectionGroup(name) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SaveConnectionGroup", name);
 }
 
 /**
@@ -438,6 +484,16 @@ export function SaveSavedQuery(q) {
  */
 export function ServerInfo(conn) {
     return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.ServerInfo", conn);
+}
+
+/**
+ * SetConnectionGroup 把连接移入分组；group 为空表示移出分组（回到根层级）。
+ * @param {string} nameOrID
+ * @param {string} group
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function SetConnectionGroup(nameOrID, group) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SetConnectionGroup", nameOrID, group);
 }
 
 /**

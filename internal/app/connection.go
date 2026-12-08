@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/xywendz/db-fly/internal/domain"
 	"github.com/xywendz/db-fly/internal/platform/audit"
@@ -64,6 +65,16 @@ func (a *App) SaveConnection(c domain.ConnectionConfig, password string, replace
 	if c.TimeoutSec <= 0 {
 		c.TimeoutSec = 15
 	}
+	// 分组名归一化：空字符串表示未分组（直接显示在资源管理器根层级）。
+	// 连接表单允许直接填写新分组名，因此这里把新分组登记到分组列表，保证树形视图可展开。
+	c.Group = strings.TrimSpace(c.Group)
+	if c.Group != "" {
+		group, err := normalizeConnectionGroupName(c.Group)
+		if err != nil {
+			return domain.ConnectionConfig{}, err
+		}
+		c.Group = group
+	}
 	c.Password = ""
 
 	if replacePassword || password != "" {
@@ -80,7 +91,13 @@ func (a *App) SaveConnection(c domain.ConnectionConfig, password string, replace
 		}
 	}
 
+	// 先补齐旧配置中隐含的分组（顺序稳定），再写入连接与分组引用：
+	// 这样「在连接表单里填新分组名」会把新分组追加到列表末尾，而不是按名称插到中间。
+	config.EnsureConnectionGroups(cfg)
 	config.UpsertConnection(cfg, c)
+	if c.Group != "" {
+		config.AddConnectionGroup(cfg, c.Group)
+	}
 	if err := a.Config.Save(cfg); err != nil {
 		return domain.ConnectionConfig{}, err
 	}

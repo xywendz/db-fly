@@ -32,7 +32,11 @@ import SettingsDialog from "./components/SettingsDialog.vue";
 
 const store = useWorkspace();
 
-const connDialog = ref<{ open: boolean; editing: ConnectionConfig | null }>({ open: false, editing: null });
+const connDialog = ref<{ open: boolean; editing: ConnectionConfig | null; group: string }>({
+  open: false,
+  editing: null,
+  group: "",
+});
 const settingsOpen = ref(false);
 // 对话框开关与内容解耦：about 只承载加载失败时的提示文本，
 // 点击「检查更新」不再清空内容导致弹窗关闭。
@@ -55,8 +59,9 @@ const firstDb = computed(() => {
   return store.activeDb || (store.dbCache[c || ""] || [])[0]?.name || "";
 });
 
-function openConnDialog(c: ConnectionConfig | null) {
-  connDialog.value = { open: true, editing: c };
+function openConnDialog(c: ConnectionConfig | null, group = "") {
+  // group 仅对新建生效：从分组的「新建连接」入口进来时预填该分组。
+  connDialog.value = { open: true, editing: c, group: c ? "" : group };
 }
 function target(p?: { conn?: string; database?: string }) {
   const conn = p?.conn || store.activeConn || store.connections[0]?.name || "";
@@ -326,6 +331,7 @@ onUnmounted(() => {
     <ConnectionDialog
       :open="connDialog.open"
       :editing="connDialog.editing"
+      :group="connDialog.group"
       @close="connDialog.open = false"
       @saved="store.invalidateAll(); store.loadConnections()"
     />

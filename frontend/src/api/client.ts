@@ -95,6 +95,21 @@ export const kindCapabilities = (kind: Kind) =>
   call<Capability[]>(raw.KindCapabilities(kind), false);
 export const validateConnection = (c: ConnectionConfig) => call<boolean>(raw.ValidateConnection(c), false);
 
+// ===== 连接分组 =====
+// 分组只是连接的展示组织：列表顺序即资源管理器顺序，连接通过 group 字段引用分组名。
+export const listConnectionGroups = () => call<string[]>(raw.ListConnectionGroups(), false);
+export const saveConnectionGroup = (name: string) =>
+  call<string[]>(raw.SaveConnectionGroup(name), false);
+export const renameConnectionGroup = (oldName: string, newName: string) =>
+  call<string[]>(raw.RenameConnectionGroup(oldName, newName), false);
+export const deleteConnectionGroup = (name: string) =>
+  call<string[]>(raw.DeleteConnectionGroup(name), false);
+export const moveConnectionGroup = (name: string, delta: number) =>
+  call<string[]>(raw.MoveConnectionGroup(name, delta), false);
+/** 把连接移入分组；group 为空表示移出分组（直接显示在根层级）。 */
+export const setConnectionGroup = (nameOrID: string, group: string) =>
+  call<boolean>(raw.SetConnectionGroup(nameOrID, group), false);
+
 // ===== 元数据浏览 =====
 export const serverInfo = (conn: string) => call<ServerInfo>(raw.ServerInfo(conn));
 export const connectionCapabilities = (conn: string) =>

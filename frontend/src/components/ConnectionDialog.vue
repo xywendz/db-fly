@@ -7,7 +7,7 @@ import { KIND_FORMS, KIND_ORDER, TLS_OPTIONS, blankFor, formOf } from "@/config/
 import Modal from "./ui/Modal.vue";
 import Icon from "./ui/Icon.vue";
 
-const props = defineProps<{ open: boolean; editing: ConnectionConfig | null }>();
+const props = defineProps<{ open: boolean; editing: ConnectionConfig | null; group?: string }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
 const store = useWorkspace();
 
@@ -21,6 +21,23 @@ const testState = ref<{ level: "ok" | "error" | "info"; text: string } | null>(n
 const errors = ref<Record<string, string>>({});
 const showAdvanced = ref(false);
 const extraParams = ref<{ key: string; value: string }[]>([]);
+// 分组：下拉选择已有分组，或就地新建一个分组名（保存连接时由后端登记，避免拼写差异产生两个分组）。
+const newGroupMode = ref(false);
+const newGroupName = ref("");
+
+function toggleNewGroup() {
+  newGroupMode.value = !newGroupMode.value;
+  newGroupName.value = "";
+  form.value.group = "";
+}
+
+function applyNewGroup() {
+  const name = newGroupName.value.trim();
+  if (!name) return;
+  form.value.group = name;
+  newGroupMode.value = false;
+  newGroupName.value = "";
+}
 
 const cfg = computed(() => formOf(form.value.kind));
 const isEdit = computed(() => !!props.editing?.name);
@@ -74,6 +91,8 @@ watch(
       form.value = { ...props.editing, params: { ...(props.editing.params ?? {}) } };
     } else {
       form.value = blankFor("mysql");
+      // 从分组的「新建连接」入口进来时，默认落到该分组；否则为未分组（直接显示在根层级）。
+      form.value.group = props.group ?? "";
       const k = kinds.value.find((x) => x.kind === form.value.kind);
       if (k) form.value.port = k.default_port;
     }
@@ -81,16 +100,21 @@ watch(
     testState.value = null;
     errors.value = {};
     showAdvanced.value = false;
+    newGroupMode.value = false;
+    newGroupName.value = "";
     loadGenericParams();
   },
 );
 
 function chooseKind(kind: Kind) {
   const name = form.value.name;
+  // 切换类型只重建连接参数，保留已填写的名称与分组，避免用户重复输入。
+  const group = form.value.group;
   const next = blankFor(kind);
   const info = kinds.value.find((k) => k.kind === kind);
   if (info?.default_port) next.port = info.default_port;
   next.name = name;
+  next.group = group;
   form.value = next;
   password.value = "";
   testState.value = null;
@@ -146,6 +170,10 @@ async function test() {
 
 async function save() {
   syncExtraParams();
+  // 就地新建分组时，以输入的名称作为分组名；保存连接时后端会自动登记该分组。
+  if (newGroupMode.value && newGroupName.value.trim()) {
+    form.value.group = newGroupName.value.trim();
+  }
   if (!validate()) return;
   saving.value = true;
   try {
@@ -263,7 +291,28 @@ async function save() {
 
       <div v-if="showAdvanced" class="card">
         <div class="card-body form-grid">
-          <div class="field"><label class="field-label">分组</label><input v-model="form.group" placeholder="例如：生产环境" /></div>
+          <div class="field span-2">
+            <label class="field-label">分组</label>
+            <div class="row" style="gap: 6px">
+              <select v-model="form.group" class="grow" :disabled="newGroupMode">
+                <option value="">未分组（直接显示在根层级）</option>
+                <option v-for="g in store.groups" :key="g" :value="g">{{ g }}</option>
+              </select>
+              <button class="btn btn-sm" :title="newGroupMode ? '取消新建分组' : '新建分组'" @click="toggleNewGroup">
+                <Icon :name="newGroupMode ? 'close' : 'plus'" :size="12" />
+              </button>
+            </div>
+            <div v-if="newGroupMode" class="row" style="gap: 6px; margin-top: 4px">
+              <input
+                v-model="newGroupName"
+                class="grow"
+                placeholder="新分组名称（保存连接时自动创建）"
+                @keydown.enter.prevent="applyNewGroup"
+              />
+              <button class="btn btn-sm" :disabled="!newGroupName.trim()" @click="applyNewGroup">确定</button>
+            </div>
+            <span class="field-hint">分组只影响资源管理器的展示顺序，不影响连接本身。</span>
+          </div>
           <div class="field"><label class="field-label">标识色</label><input v-model="form.color" placeholder="#7c6cff" /></div>
           <div v-if="cfg.showTLS" class="field">
             <label class="field-label">TLS / SSL 模式</label>

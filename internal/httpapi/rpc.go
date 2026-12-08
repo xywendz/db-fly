@@ -15,7 +15,7 @@ import (
 	"github.com/xywendz/db-fly/internal/domain"
 )
 
-// allowedMethods 是 B/S 模式对外的接口契约：与 frontend/src/api/client.ts 的 43 个调用一一对应。
+// allowedMethods 是 B/S 模式对外的接口契约：与 frontend/src/api/client.ts 的 49 个调用一一对应。
 // 白名单而非全量反射导出，可避免把构造器、辅助方法意外暴露为 HTTP 端点。
 var allowedMethods = map[string]struct{}{
 	// 连接管理
@@ -23,6 +23,9 @@ var allowedMethods = map[string]struct{}{
 	"CloseConnection": {}, "OpenConnections": {}, "TestConnection": {},
 	"TestSavedConnection": {}, "ListKinds": {}, "KindCapabilities": {},
 	"ValidateConnection": {},
+	// 连接分组
+	"ListConnectionGroups": {}, "SaveConnectionGroup": {}, "RenameConnectionGroup": {},
+	"DeleteConnectionGroup": {}, "MoveConnectionGroup": {}, "SetConnectionGroup": {},
 	// 元数据浏览
 	"ServerInfo": {}, "ConnectionCapabilities": {}, "ListDatabases": {},
 	"ListSchemas": {}, "ListObjects": {}, "DescribeObject": {},

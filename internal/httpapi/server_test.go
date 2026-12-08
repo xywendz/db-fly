@@ -337,3 +337,41 @@ func TestSavedFolderRPC(t *testing.T) {
 		}
 	}
 }
+
+// TestConnectionGroupRPC 覆盖连接分组的 HTTP 门面：新建/重命名/排序/移动连接/删除。
+// 分组只影响资源管理器展示，因此不建立数据库会话，可在无真实数据库时验证。
+func TestConnectionGroupRPC(t *testing.T) {
+	_, h, _ := newTestServer(t, true, "")
+	cookie := register(t, h, "group-user", "password123", "")
+
+	// 保存连接时直接填分组名，后端应自动登记该分组。
+	conn := `[{"id":"","name":"g-mysql","kind":"mysql","host":"127.0.0.1","port":3306,"group":"生产"},"",false]`
+	if rec := postRPC(t, h, cookie, "SaveConnection", conn); rec.Code != http.StatusOK {
+		t.Fatalf("SaveConnection = %d %s", rec.Code, rec.Body.String())
+	}
+
+	checks := []struct {
+		method string
+		args   string
+		want   string
+	}{
+		{"ListConnectionGroups", `[]`, "生产"},
+		{"SaveConnectionGroup", `["测试"]`, "测试"},
+		{"RenameConnectionGroup", `["生产","线上"]`, "线上"},
+		{"MoveConnectionGroup", `["线上",1]`, "线上"},
+		{"SetConnectionGroup", `["g-mysql","测试"]`, "true"},
+		{"SetConnectionGroup", `["g-mysql",""]`, "true"},
+		{"DeleteConnectionGroup", `["测试"]`, "线上"},
+	}
+	for _, c := range checks {
+		rec := postRPC(t, h, cookie, c.method, c.args)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), c.want) {
+			t.Fatalf("%s = %d %s", c.method, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 移入不存在的分组应被拒绝（显式移动不隐式建组）。
+	if rec := postRPC(t, h, cookie, "SetConnectionGroup", `["g-mysql","不存在"]`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("移动到不存在的分组应返回 400，得到 %d %s", rec.Code, rec.Body.String())
+	}
+}

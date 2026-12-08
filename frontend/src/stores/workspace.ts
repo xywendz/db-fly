@@ -102,6 +102,9 @@ let toastSeq = 0;
 
 export const useWorkspace = defineStore("workspace", () => {
   const connections = ref<ConnectionConfig[]>([]);
+  // groups 是连接分组的有序列表（顺序即资源管理器展示顺序）。
+  // 连接通过 group 字段引用分组名；未引用任何分组的连接直接显示在根层级。
+  const groups = ref<string[]>([]);
   const capabilities = ref<Record<string, Capability[]>>({});
   const connStatus = ref<Record<string, "on" | "err" | "">>({});
   // openConns 记录已建立会话（已打开）的连接名，供资源管理器显示可关闭状态。
@@ -222,7 +225,14 @@ export const useWorkspace = defineStore("workspace", () => {
   }
 
   async function loadConnections() {
-    connections.value = await api.listConnections();
+    // 分组与连接一次拉取：树形视图与连接对话框共用同一份分组列表，
+    // 避免"对话框里没有最新分组"的错位。
+    const [conns, grps] = await Promise.all([
+      api.listConnections(),
+      api.listConnectionGroups().catch(() => [] as string[]),
+    ]);
+    connections.value = conns;
+    groups.value = grps;
     if (!connections.value.find((c) => c.name === activeConn.value)) {
       activeConn.value = connections.value[0]?.name ?? "";
     }
@@ -235,6 +245,48 @@ export const useWorkspace = defineStore("workspace", () => {
         }
       }
     }
+  }
+
+  /** 属于指定分组的连接（按配置顺序）。 */
+  function connsOf(group: string): ConnectionConfig[] {
+    return connections.value.filter((c) => (c.group ?? "") === group);
+  }
+
+  /** 未分组连接：直接显示在根层级，不套"未分组"节点。 */
+  const ungroupedConns = computed(() =>
+    connections.value.filter((c) => !c.group || !groups.value.includes(c.group)),
+  );
+
+  async function createGroup(name: string) {
+    groups.value = await api.saveConnectionGroup(name);
+    return groups.value;
+  }
+
+  /** 重命名分组：后端会同步迁移组内连接的引用，因此需要重载连接。 */
+  async function renameGroup(oldName: string, newName: string) {
+    groups.value = await api.renameConnectionGroup(oldName, newName);
+    await loadConnections();
+    return groups.value;
+  }
+
+  /** 删除分组：组内连接回落为未分组（连接本身保留）。 */
+  async function deleteGroup(name: string) {
+    groups.value = await api.deleteConnectionGroup(name);
+    await loadConnections();
+    return groups.value;
+  }
+
+  /** 调整分组顺序：delta<0 上移，delta>0 下移。 */
+  async function moveGroup(name: string, delta: number) {
+    groups.value = await api.moveConnectionGroup(name, delta);
+    return groups.value;
+  }
+
+  /** 把连接移入分组；group 为空表示移出分组。局部更新连接，避免整表重载抖动树状态。 */
+  async function moveConnToGroup(connName: string, group: string) {
+    await api.setConnectionGroup(connName, group);
+    const target = connections.value.find((c) => c.name === connName);
+    if (target) target.group = group || undefined;
   }
 
   async function loadOpenConns() {
@@ -660,6 +712,14 @@ export const useWorkspace = defineStore("workspace", () => {
 
   return {
     connections,
+    groups,
+    connsOf,
+    ungroupedConns,
+    createGroup,
+    renameGroup,
+    deleteGroup,
+    moveGroup,
+    moveConnToGroup,
     capabilities,
     capabilitiesOf,
     connStatus,
