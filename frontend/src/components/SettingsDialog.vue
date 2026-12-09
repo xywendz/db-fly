@@ -27,6 +27,9 @@ const draft = ref<UISettings>({ ...settings.state });
 const syncStatus = ref<SyncStatus | null>(null);
 const loginSession = ref<LoginSession | null>(null);
 const gistId = ref("");
+const syncPassword = ref("");
+const storedPassword = ref("");
+const showPassword = ref(false);
 const syncBusy = ref(false);
 let loginTimer = 0;
 
@@ -49,6 +52,12 @@ async function refreshSyncStatus() {
     const s = await api.syncStatus();
     syncStatus.value = s;
     gistId.value = s.gist_id || "";
+    // 直接读取本机口令判断是否已设置，避免状态字段与凭证库不同步时误显示"未设置"。
+    try {
+      storedPassword.value = await api.syncPassword();
+    } catch {
+      storedPassword.value = "";
+    }
     if (s.state === "login") {
       await pollLogin();
     } else {
@@ -70,10 +79,12 @@ async function pollLogin() {
     loginSession.value = session;
     if (session.status === "success") {
       stopLoginPolling();
+      loginSession.value = null; // 结束等待态，否则登录按钮会一直禁用
       ws.setStatus("GitHub 登录成功，同步已在后台启动", "ok");
       void refreshSyncStatus();
     } else if (session.status === "expired" || session.status === "denied") {
       stopLoginPolling();
+      loginSession.value = null; // 允许重新发起授权
       ws.setStatus(session.status === "denied" ? "已拒绝 GitHub 授权" : "授权已过期，请重试", "warn");
       void refreshSyncStatus();
     }
@@ -141,6 +152,69 @@ async function applyGistId() {
   }
 }
 
+async function togglePasswordSync(enabled: boolean) {
+  syncBusy.value = true;
+  try {
+    await api.syncSetPasswordSync(enabled);
+    ws.setStatus(enabled ? "已开启连接密码同步" : "已关闭连接密码同步", "ok");
+    void refreshSyncStatus();
+  } catch (e) {
+    ws.setStatus(errorMessage(e), "error");
+    void refreshSyncStatus(); // 恢复复选框到后端真实状态
+  } finally {
+    syncBusy.value = false;
+  }
+}
+
+function toggleShowPassword() {
+  if (showPassword.value) {
+    showPassword.value = false;
+    syncPassword.value = "";
+    return;
+  }
+  syncPassword.value = storedPassword.value;
+  showPassword.value = true;
+}
+
+async function applySyncPassword() {
+  if (!syncPassword.value) return;
+  syncBusy.value = true;
+  try {
+    await api.syncSetPassword(syncPassword.value);
+    storedPassword.value = syncPassword.value;
+    syncPassword.value = "";
+    showPassword.value = false;
+    ws.setStatus("加密口令已设置", "ok");
+    void refreshSyncStatus();
+  } catch (e) {
+    ws.setStatus(errorMessage(e), "error");
+  } finally {
+    syncBusy.value = false;
+  }
+}
+
+async function clearSyncPassword() {
+  if (!(await ws.confirm({
+    title: "清除同步密码",
+    message: "清除后 Gist 内容会改为明文上传，确定继续吗？",
+    confirmText: "清除密码",
+    danger: true,
+  }))) return;
+  syncBusy.value = true;
+  try {
+    await api.syncSetPassword("");
+    storedPassword.value = "";
+    syncPassword.value = "";
+    showPassword.value = false;
+    ws.setStatus("已清除加密口令", "ok");
+    void refreshSyncStatus();
+  } catch (e) {
+    ws.setStatus(errorMessage(e), "error");
+  } finally {
+    syncBusy.value = false;
+  }
+}
+
 async function logout() {
   if (!(await ws.confirm({
     title: "退出 GitHub 登录",
@@ -166,6 +240,8 @@ watch(
   (open) => {
     if (open) {
       draft.value = { ...settings.state };
+      syncPassword.value = "";
+      showPassword.value = false;
       void refreshSyncStatus();
     } else {
       applySettings(settings.state);
@@ -293,19 +369,51 @@ function save() {
             <input v-model="gistId" class="mono" placeholder="留空由系统自动发现" />
             <button class="btn btn-sm" :disabled="syncBusy" @click="applyGistId">应用</button>
           </div>
+          <div class="sync-row">
+            <span class="sync-label">加密口令</span>
+            <input
+              v-model="syncPassword"
+              :type="showPassword ? 'text' : 'password'"
+              autocomplete="new-password"
+              class="mono"
+              :placeholder="storedPassword ? '已设置，输入新口令可更换' : '未设置，输入任意内容启用加密'"
+              @keyup.enter="applySyncPassword"
+            />
+            <button v-if="storedPassword" class="btn btn-sm" @click="toggleShowPassword">
+              {{ showPassword ? "隐藏" : "查看" }}
+            </button>
+            <button class="btn btn-sm" :disabled="syncBusy || !syncPassword" @click="applySyncPassword">应用</button>
+            <button v-if="storedPassword" class="btn btn-sm" :disabled="syncBusy" @click="clearSyncPassword">
+              清除
+            </button>
+          </div>
+          <div class="sync-row">
+            <span class="sync-label">连接密码</span>
+            <label class="check-line">
+              <input
+                type="checkbox"
+                :checked="!!syncStatus.sync_passwords"
+                :disabled="syncBusy"
+                @change="togglePasswordSync(($event.target as HTMLInputElement).checked)"
+              />
+              同步连接密码（仅此项加密）
+            </label>
+          </div>
+          <p class="field-hint">连接、分组与收藏脚本始终明文同步；只有连接密码用上面的口令加密后上传。口令无长度限制，只保存在本机凭证库。</p>
           <div class="sync-actions">
             <button class="btn btn-sm" :disabled="syncBusy" @click="syncNow">
               <Icon name="refresh" :size="13" /> 立即同步
             </button>
             <button class="btn btn-sm" @click="logout">退出登录</button>
           </div>
-          <p class="field-hint">同步连接、分组、收藏脚本；不上传密码、查询历史与偏好。Gist 为私有，但 GitHub 的 gist 权限覆盖账号下所有 Gist。</p>
+          <p class="field-hint">同步连接、分组、收藏脚本；查询历史与偏好不上传，连接密码仅在开启开关后加密上传。Gist 为私有，但 GitHub 的 gist 权限覆盖账号下所有 Gist。</p>
         </template>
         <template v-else>
           <p class="field-hint" style="margin: 0 0 8px">
-            使用 GitHub 设备码授权，把连接与收藏同步到你的私有 Gist；密码与查询历史始终留在本机。
+            使用 GitHub 设备码授权，把连接与收藏同步到你的私有 Gist；连接密码可选加密同步，查询历史始终留在本机。
           </p>
-          <button class="btn btn-primary btn-sm" :disabled="!!loginSession" @click="startLogin">
+          <div v-if="syncStatus?.last_error" class="sync-error">最近错误：{{ syncStatus.last_error }}</div>
+          <button class="btn btn-primary btn-sm" :disabled="loginSession?.status === 'pending'" @click="startLogin">
             使用 GitHub 登录
           </button>
         </template>

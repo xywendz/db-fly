@@ -560,6 +560,29 @@ export function SyncSetGistID(id) {
 }
 
 /**
+ * @param {string} password
+ * @returns {$CancellablePromise<void>}
+ */
+export function SyncSetPassword(password) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncSetPassword", password);
+}
+
+/**
+ * @param {boolean} enabled
+ * @returns {$CancellablePromise<void>}
+ */
+export function SyncSetPasswordSync(enabled) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncSetPasswordSync", enabled);
+}
+
+/**
+ * @returns {$CancellablePromise<string>}
+ */
+export function SyncPassword() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncPassword");
+}
+
+/**
  * GitHub 设备码登录与后台同步。默认情况未登录时所有同步调用会立即返回，
  * 不需要前端做额外状态判断。
  * @returns {$CancellablePromise<app$0.SyncStatus>}

@@ -48,13 +48,28 @@ func ClientIDValue() string {
 	return strings.TrimSpace(ClientID)
 }
 
-// 设备码轮询的几种非成功状态，上层据此决定等待、重试或终止。
+// 设备码轮询与 token 刷新的几种非成功状态，上层据此决定等待、重试或终止。
 var (
 	ErrAuthorizationPending = errors.New("authorization_pending")
 	ErrSlowDown             = errors.New("slow_down")
 	ErrExpiredToken         = errors.New("expired_token")
 	ErrAccessDenied         = errors.New("access_denied")
+	// ErrBadRefreshToken 表示 refresh token 已失效，必须重新授权。
+	ErrBadRefreshToken = errors.New("bad_refresh_token")
 )
+
+// ResponseError 是 GitHub OAuth 返回的结构化错误（哨兵之外的错误码）。
+type ResponseError struct {
+	Code        string
+	Description string
+}
+
+func (e *ResponseError) Error() string {
+	if e.Description != "" {
+		return "GitHub 授权失败: " + e.Code + ": " + e.Description
+	}
+	return "GitHub 授权失败: " + e.Code
+}
 
 // DeviceAuth 是设备码授权的起始信息，展示给用户完成浏览器验证。
 type DeviceAuth struct {
@@ -63,6 +78,15 @@ type DeviceAuth struct {
 	VerificationURI string `json:"verification_uri"`
 	ExpiresIn       int    `json:"expires_in"`
 	Interval        int    `json:"interval"`
+}
+
+// Token 是 GitHub token 端点返回的完整凭据。
+type Token struct {
+	AccessToken  string
+	RefreshToken string
+	TokenType    string
+	Scope        string
+	ExpiresAt    time.Time // 未返回 expires_in 时为零值，表示不会主动过期轮换
 }
 
 // OAuthClient 实现 GitHub 设备码流程。
@@ -111,42 +135,137 @@ func (c *OAuthClient) StartDeviceFlow(ctx context.Context) (DeviceAuth, error) {
 	return auth, nil
 }
 
-// Exchange 用 device code 换取 access token。
-// pending / slow_down 通过返回 ErrAuthorizationPending / ErrSlowDown 表达，
-// 不视为网络错误；expired / denied 直接终止流程。
-func (c *OAuthClient) Exchange(ctx context.Context, deviceCode string) (string, error) {
+// tokenReply 覆盖设备码换取与 refresh_token 刷新两种响应的全部字段。
+type tokenReply struct {
+	AccessToken      string `json:"access_token"`
+	RefreshToken     string `json:"refresh_token"`
+	TokenType        string `json:"token_type"`
+	Scope            string `json:"scope"`
+	ExpiresIn        int    `json:"expires_in"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+// ExchangeToken 用 device code 换取完整 token，包含 refresh token 与有效期。
+// pending / slow_down 通过哨兵错误表达，不视为网络错误。
+func (c *OAuthClient) ExchangeToken(ctx context.Context, deviceCode string) (Token, error) {
 	form := url.Values{
 		"client_id":   {c.clientID()},
 		"device_code": {deviceCode},
 		"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
 	}
-	var reply struct {
-		AccessToken string `json:"access_token"`
-		TokenType   string `json:"token_type"`
-		Scope       string `json:"scope"`
-		Error       string `json:"error"`
-		ErrorDesc   string `json:"error_description"`
+	reply, err := c.tokenRequest(ctx, form)
+	if err != nil {
+		return Token{}, err
 	}
-	if err := c.postForm(ctx, c.endpoint(c.TokenURL, TokenEndpoint), form, &reply); err != nil {
-		return "", err
+	if mapped := mapTokenError(reply.Error, reply.ErrorDescription); mapped != nil {
+		return Token{}, mapped
 	}
-	switch reply.Error {
+	tok := tokenFromReply(reply)
+	if tok.AccessToken == "" {
+		return Token{}, errors.New("GitHub 未返回 access token")
+	}
+	return tok, nil
+}
+
+// Exchange 是 ExchangeToken 的兼容包装，只返回 access token。
+func (c *OAuthClient) Exchange(ctx context.Context, deviceCode string) (string, error) {
+	tok, err := c.ExchangeToken(ctx, deviceCode)
+	return tok.AccessToken, err
+}
+
+// Refresh 用 refresh token 换取新 token。GitHub 设备码流程的刷新只需要
+// client_id，不需要 client_secret；刷新成功后旧 refresh token 立即失效。
+func (c *OAuthClient) Refresh(ctx context.Context, refreshToken string) (Token, error) {
+	if strings.TrimSpace(refreshToken) == "" {
+		return Token{}, ErrBadRefreshToken
+	}
+	form := url.Values{
+		"client_id":     {c.clientID()},
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+	}
+	reply, err := c.tokenRequest(ctx, form)
+	if err != nil {
+		return Token{}, err
+	}
+	if mapped := mapTokenError(reply.Error, reply.ErrorDescription); mapped != nil {
+		return Token{}, mapped
+	}
+	tok := tokenFromReply(reply)
+	if tok.AccessToken == "" {
+		return Token{}, errors.New("GitHub 未返回 access token")
+	}
+	return tok, nil
+}
+
+func tokenFromReply(reply tokenReply) Token {
+	return Token{
+		AccessToken:  reply.AccessToken,
+		RefreshToken: reply.RefreshToken,
+		TokenType:    reply.TokenType,
+		Scope:        reply.Scope,
+		ExpiresAt:    parseTokenExpiry(reply.ExpiresIn),
+	}
+}
+
+func parseTokenExpiry(seconds int) time.Time {
+	if seconds <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Duration(seconds) * time.Second)
+}
+
+func mapTokenError(code, description string) error {
+	switch code {
 	case "":
-		if reply.AccessToken == "" {
-			return "", errors.New("GitHub 未返回 access token")
-		}
-		return reply.AccessToken, nil
+		return nil
 	case "authorization_pending":
-		return "", ErrAuthorizationPending
+		return ErrAuthorizationPending
 	case "slow_down":
-		return "", ErrSlowDown
+		return ErrSlowDown
 	case "expired_token":
-		return "", ErrExpiredToken
+		return ErrExpiredToken
 	case "access_denied":
-		return "", ErrAccessDenied
+		return ErrAccessDenied
+	case "bad_refresh_token", "invalid_grant":
+		return ErrBadRefreshToken
 	default:
-		return "", fmt.Errorf("GitHub 授权失败: %s %s", reply.Error, reply.ErrorDesc)
+		return &ResponseError{Code: code, Description: description}
 	}
+}
+
+// tokenRequest 读取 token 端点的完整响应；即使 HTTP 非 2xx 也先解析 JSON，
+// 这样 GitHub 返回的结构化错误码能被准确映射为哨兵错误。
+func (c *OAuthClient) tokenRequest(ctx context.Context, form url.Values) (tokenReply, error) {
+	var reply tokenReply
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(c.TokenURL, TokenEndpoint), strings.NewReader(form.Encode()))
+	if err != nil {
+		return reply, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return reply, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return reply, err
+	}
+	parseErr := json.Unmarshal(body, &reply)
+	httpFailed := resp.StatusCode < 200 || resp.StatusCode >= 300
+	if parseErr != nil || httpFailed {
+		if mapped := mapTokenError(reply.Error, reply.ErrorDescription); mapped != nil {
+			return reply, mapped
+		}
+		if parseErr != nil {
+			return reply, fmt.Errorf("解析 GitHub token 响应失败: %w", parseErr)
+		}
+		return reply, fmt.Errorf("GitHub token 请求失败: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return reply, nil
 }
 
 // Login 查询 token 对应的 GitHub 登录名，用于设置页展示。

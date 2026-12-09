@@ -20,6 +20,8 @@
  * @property {string} [last_success_at]
  * @property {string} [last_error]
  * @property {string} [gist_id]
+ * @property {boolean} password_enabled
+ * @property {boolean} sync_passwords
  */
 
 // In interface mode, this file is likely to contain just comments.

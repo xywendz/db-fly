@@ -13,4 +13,7 @@ func (b *Bridge) SyncLoginCancel()                          { b.app.SyncLoginCan
 func (b *Bridge) SyncLogout() error                         { return b.app.SyncLogout() }
 func (b *Bridge) SyncNow() error                            { return b.app.SyncNow() }
 func (b *Bridge) SyncSetGistID(id string) error             { return b.app.SyncSetGistID(id) }
+func (b *Bridge) SyncSetPassword(password string) error     { return b.app.SyncSetPassword(password) }
+func (b *Bridge) SyncSetPasswordSync(enabled bool) error    { return b.app.SyncSetPasswordSync(enabled) }
+func (b *Bridge) SyncPassword() (string, error)             { return b.app.SyncPassword() }
 func (b *Bridge) SyncNotifyActive()                         { b.app.SyncNotifyActive() }

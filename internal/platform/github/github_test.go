@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -56,7 +57,7 @@ func TestDeviceFlowAndExchange(t *testing.T) {
 				_, _ = io.WriteString(w, `{"error":"access_denied"}`)
 				return
 			}
-			_, _ = io.WriteString(w, `{"access_token":"tok_1","token_type":"bearer","scope":"gist"}`)
+			_, _ = io.WriteString(w, `{"access_token":"tok_1","refresh_token":"ref_1","expires_in":28800,"token_type":"bearer","scope":"gist"}`)
 		case strings.HasSuffix(r.URL.Path, "/user"):
 			if r.Header.Get("Authorization") != "Bearer tok_1" {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -90,6 +91,10 @@ func TestDeviceFlowAndExchange(t *testing.T) {
 	}
 	if !strings.Contains(tokenForm, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code") {
 		t.Fatalf("grant_type 错误: %s", tokenForm)
+	}
+	full, err := client.ExchangeToken(context.Background(), auth.DeviceCode)
+	if err != nil || full.AccessToken != "tok_1" || full.RefreshToken != "ref_1" || full.ExpiresAt.IsZero() {
+		t.Fatalf("完整 token 解析失败: %+v %v", full, err)
 	}
 	if _, err := client.Exchange(context.Background(), "badcode"); err != ErrAccessDenied {
 		t.Fatalf("access_denied 应返回对应哨兵错误，得到 %v", err)
@@ -203,5 +208,89 @@ func TestGistDiscoverGetCreateUpdate(t *testing.T) {
 	}
 	if created["public"] != false {
 		t.Fatalf("Gist 必须是私有的: %+v", created)
+	}
+}
+
+func TestRefreshToken(t *testing.T) {
+	var forms []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		forms = append(forms, string(b))
+		switch {
+		case strings.Contains(string(b), "refresh_token=stale"):
+			_, _ = io.WriteString(w, `{"error":"bad_refresh_token","error_description":"The token is invalid"}`)
+		case strings.Contains(string(b), "refresh_token=misc"):
+			_, _ = io.WriteString(w, `{"error":"unsupported_grant_type"}`)
+		default:
+			_, _ = io.WriteString(w, `{"access_token":"tok_2","refresh_token":"ref_2","expires_in":28800}`)
+		}
+	}))
+	defer srv.Close()
+	client := &OAuthClient{ClientID: "cid", TokenURL: srv.URL}
+
+	tok, err := client.Refresh(context.Background(), "ref_1")
+	if err != nil || tok.AccessToken != "tok_2" || tok.RefreshToken != "ref_2" || tok.ExpiresAt.IsZero() {
+		t.Fatalf("刷新 token 失败: %+v %v", tok, err)
+	}
+	if len(forms) == 0 || !strings.Contains(forms[0], "grant_type=refresh_token") ||
+		!strings.Contains(forms[0], "refresh_token=ref_1") || strings.Contains(forms[0], "client_secret") {
+		t.Fatalf("刷新请求参数错误: %v", forms)
+	}
+	if _, err := client.Refresh(context.Background(), "stale"); err != ErrBadRefreshToken {
+		t.Fatalf("bad_refresh_token 应返回哨兵错误: %v", err)
+	}
+	if _, err := client.Refresh(context.Background(), ""); err != ErrBadRefreshToken {
+		t.Fatalf("空 refresh token 应返回哨兵错误: %v", err)
+	}
+	_, err = client.Refresh(context.Background(), "misc")
+	var respErr *ResponseError
+	if !errors.As(err, &respErr) || respErr.Code != "unsupported_grant_type" {
+		t.Fatalf("未知错误应返回结构化错误: %v", err)
+	}
+}
+
+func TestGistRefreshOnUnauthorized(t *testing.T) {
+	oldRequests, newRequests := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer old":
+			oldRequests++
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+		case "Bearer new":
+			newRequests++
+			if r.Method == http.MethodGet && r.URL.Path == "/" {
+				_, _ = io.WriteString(w, `[{"id":"g9","description":"`+gistMarker+`"}]`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"g9"}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+	refreshes := 0
+	client := &GistClient{BaseURL: srv.URL, RefreshToken: func(context.Context) (string, error) {
+		refreshes++
+		return "new", nil
+	}}
+	id, err := client.Discover(context.Background(), "old")
+	if err != nil || id != "g9" {
+		t.Fatalf("Discover 应刷新并重放: %q %v", id, err)
+	}
+	created, err := client.Create(context.Background(), "old", `{"schema":1}`)
+	if err != nil || created.ID != "g9" {
+		t.Fatalf("Create 应刷新并重放: %+v %v", created, err)
+	}
+	if refreshes != 2 || oldRequests != 2 || newRequests != 2 {
+		t.Fatalf("每次 401 应刷新并只重放一次: refresh=%d old=%d new=%d", refreshes, oldRequests, newRequests)
+	}
+
+	failClient := &GistClient{BaseURL: srv.URL, RefreshToken: func(context.Context) (string, error) {
+		return "", ErrBadRefreshToken
+	}}
+	if _, err := failClient.Discover(context.Background(), "old"); err != ErrBadRefreshToken {
+		t.Fatalf("刷新失败应向上传递: %v", err)
 	}
 }

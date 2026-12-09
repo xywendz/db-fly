@@ -31,6 +31,8 @@ type SyncState struct {
 	BaseHash      string    `json:"base_hash,omitempty"`
 	FailedCount   int       `json:"failed_count,omitempty"`
 	LastError     string    `json:"last_error,omitempty"`
+	// SyncPasswords 控制是否把加密后的连接密码一并写入同步载荷。
+	SyncPasswords bool `json:"sync_passwords,omitempty"`
 }
 
 // AddSyncTombstone 记录一条删除标记（同 ID 重复删除时保留较新时间）。

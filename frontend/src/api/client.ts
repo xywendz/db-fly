@@ -209,4 +209,10 @@ export const syncLogout = () => call<void>(raw.SyncLogout(), false);
 export const syncNow = () => call<void>(raw.SyncNow(), false);
 /** Go 方法名是 SyncSetGistID（ID 大写）。 */
 export const syncSetGistID = (id: string) => call<void>(raw.SyncSetGistID(id), false);
+/** 空密码表示关闭加密；密码只保存在本机凭证库，不进入同步载荷。 */
+export const syncSetPassword = (password: string) => call<void>(raw.SyncSetPassword(password), false);
+/** 控制是否把加密后的连接密码一并同步；连接与收藏始终明文。 */
+export const syncSetPasswordSync = (enabled: boolean) => call<void>(raw.SyncSetPasswordSync(enabled), false);
+/** 读取本机保存的同步口令明文，供设置页查看。 */
+export const syncPassword = () => call<string>(raw.SyncPassword(), false);
 export const syncNotifyActive = () => call<void>(raw.SyncNotifyActive(), false);

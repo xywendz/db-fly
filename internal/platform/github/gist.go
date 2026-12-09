@@ -33,10 +33,15 @@ type Gist struct {
 	Content string
 }
 
+// TokenRefreshFunc 在 Gist 请求返回 401 时获取新的 access token。
+type TokenRefreshFunc func(ctx context.Context) (string, error)
+
 // GistClient 封装 Gist 的发现、读取、创建与乐观并发更新。
 type GistClient struct {
 	HTTP    *http.Client
 	BaseURL string
+	// RefreshToken 为空时不处理 401，保持原有行为。
+	RefreshToken TokenRefreshFunc
 }
 
 func (c *GistClient) httpClient() *http.Client {
@@ -57,12 +62,7 @@ func (c *GistClient) endpoint(path string) string {
 // Discover 在用户 Gist 列表里查找本项目创建的 Gist（按 description 标记）。
 // 多设备登录同一账号时可自动找到同一个 Gist，无需手工复制 ID。
 func (c *GistClient) Discover(ctx context.Context, token string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("?per_page=100"), nil)
-	if err != nil {
-		return "", err
-	}
-	setAuthHeaders(req, token)
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.request(ctx, http.MethodGet, "?per_page=100", token, nil)
 	if err != nil {
 		return "", err
 	}
@@ -94,7 +94,7 @@ func (c *GistClient) Discover(ctx context.Context, token string) (string, error)
 
 // Get 读取指定 Gist 中的同步文件，同时返回 ETag 供写入前并发校验使用。
 func (c *GistClient) Get(ctx context.Context, token, id string) (Gist, error) {
-	resp, err := c.do(ctx, http.MethodGet, "/"+id, token, nil)
+	resp, err := c.request(ctx, http.MethodGet, "/"+id, token, nil)
 	if err != nil {
 		return Gist{}, err
 	}
@@ -130,7 +130,7 @@ func (c *GistClient) Create(ctx context.Context, token, content string) (Gist, e
 			SyncFileName: map[string]string{"content": content},
 		},
 	}
-	resp, err := c.do(ctx, http.MethodPost, "", token, body)
+	resp, err := c.request(ctx, http.MethodPost, "", token, body)
 	if err != nil {
 		return Gist{}, err
 	}
@@ -172,7 +172,7 @@ func (c *GistClient) Update(ctx context.Context, token, id, expectedETag, conten
 			SyncFileName: map[string]string{"content": content},
 		},
 	}
-	resp, err := c.do(ctx, http.MethodPatch, "/"+id, token, body)
+	resp, err := c.request(ctx, http.MethodPatch, "/"+id, token, body)
 	if err != nil {
 		return Gist{}, err
 	}
@@ -198,6 +198,22 @@ func setAuthHeaders(req *http.Request, token string) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+}
+
+// request 是 Gist 所有网络操作的统一入口：access token 过期时刷新一次并重放。
+// body 是每次重新编码的 map，可安全重放；只重放一次避免死循环。
+func (c *GistClient) request(ctx context.Context, method, path, token string, body any) (*http.Response, error) {
+	resp, err := c.do(ctx, method, path, token, body)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || c.RefreshToken == nil {
+		return resp, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	_ = resp.Body.Close()
+	refreshed, err := c.RefreshToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, method, path, refreshed, body)
 }
 
 func (c *GistClient) do(ctx context.Context, method, path, token string, body any) (*http.Response, error) {

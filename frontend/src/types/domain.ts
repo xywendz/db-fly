@@ -390,6 +390,10 @@ export interface SyncStatus {
   last_success_at?: string;
   last_error?: string;
   gist_id?: string;
+  /** 是否设置了同步密码（永不返回明文）。 */
+  password_enabled?: boolean;
+  /** 是否同步加密后的连接密码。 */
+  sync_passwords?: boolean;
 }
 
 export interface LoginSession {

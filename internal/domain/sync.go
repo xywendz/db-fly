@@ -59,6 +59,8 @@ type SyncPayload struct {
 	SavedFolders     []string           `json:"saved_folders"`
 	SavedQueries     []SyncSavedQuery   `json:"saved_queries"`
 	Tombstones       []SyncTombstone    `json:"tombstones"`
+	// Passwords 是加密后的连接密码，键为连接 ID；连接与收藏本身保持明文。
+	Passwords map[string]string `json:"passwords,omitempty"`
 }
 
 // EmptySyncPayload 返回切片均已初始化的空载荷，便于 JSON 直接遍历。
@@ -70,6 +72,7 @@ func EmptySyncPayload() SyncPayload {
 		SavedFolders:     []string{},
 		SavedQueries:     []SyncSavedQuery{},
 		Tombstones:       []SyncTombstone{},
+		Passwords:        map[string]string{},
 	}
 }
 
@@ -86,6 +89,12 @@ func SanitizeForSync(p SyncPayload) SyncPayload {
 	out.ConnectionGroups = append([]string{}, p.ConnectionGroups...)
 	out.SavedFolders = append([]string{}, p.SavedFolders...)
 	out.SavedQueries = append([]SyncSavedQuery{}, p.SavedQueries...)
+	out.Passwords = make(map[string]string, len(p.Passwords))
+	for id, sealed := range p.Passwords {
+		if id != "" && sealed != "" {
+			out.Passwords[id] = sealed
+		}
+	}
 	for _, t := range p.Tombstones {
 		if t.ID == "" || t.DeletedAt.IsZero() {
 			continue
@@ -140,6 +149,18 @@ func MergeSync(base, local, remote SyncPayload, now time.Time) SyncPayload {
 		func(a, b SyncSavedQuery) bool { return canonicalJSON(a) == canonicalJSON(b) },
 		func(a, _ SyncSavedQuery) SyncSavedQuery { return a }, now)
 	collectTombstones(&out, SyncTombQuery, tombs)
+
+	out.Passwords = mergePasswords(base.Passwords, local.Passwords, remote.Passwords)
+	// 连接被删除后不再保留其密码密文。
+	live := make(map[string]bool, len(out.Connections))
+	for _, c := range out.Connections {
+		live[c.ID] = true
+	}
+	for id := range out.Passwords {
+		if !live[id] {
+			delete(out.Passwords, id)
+		}
+	}
 
 	sort.Slice(out.Tombstones, func(i, j int) bool {
 		if out.Tombstones[i].Kind != out.Tombstones[j].Kind {
@@ -276,6 +297,42 @@ func mergeNames(base, local, remote []string, baseT, localT, remoteT map[string]
 		}
 	}
 	return out, tombs
+}
+
+// mergePasswords 合并加密后的密码：任一方有就保留；双方都有且不同时用
+// 密文字典序对称裁决，保证两端收敛到同一份值。
+func mergePasswords(base, local, remote map[string]string) map[string]string {
+	out := make(map[string]string)
+	ids := make(map[string]struct{})
+	for _, m := range []map[string]string{base, local, remote} {
+		for id := range m {
+			ids[id] = struct{}{}
+		}
+	}
+	for id := range ids {
+		l, r := local[id], remote[id]
+		var chosen string
+		switch {
+		case l == "" || r == "":
+			chosen = l
+			if chosen == "" {
+				chosen = r
+			}
+			if chosen == "" {
+				chosen = base[id]
+			}
+		case l == r:
+			chosen = l
+		case l > r:
+			chosen = l
+		default:
+			chosen = r
+		}
+		if chosen != "" {
+			out[id] = chosen
+		}
+	}
+	return out
 }
 
 func resolveState[T any](base, local, remote syncState[T], equal func(T, T) bool, mergeFields func(T, T) T) syncState[T] {
