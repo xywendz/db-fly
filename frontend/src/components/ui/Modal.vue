@@ -10,11 +10,13 @@ const props = withDefaults(
     width?: string;
     /** 需要固定高度的弹窗可传入，内容超出时由内部滚动区处理，避免切换页签时弹窗伸缩。 */
     height?: string;
+    /** 追加到内容区的类名，供设置页等分栏布局去掉默认内边距与滚动。 */
+    bodyClass?: string;
     /** 表单类弹窗可关闭遮罩关闭，避免误点弹窗外丢失已填内容。 */
     closeOnMask?: boolean;
     closeOnEsc?: boolean;
   }>(),
-  { width: "480px", closeOnMask: true, closeOnEsc: true },
+  { width: "480px", height: "", bodyClass: "", closeOnMask: true, closeOnEsc: true },
 );
 const emit = defineEmits<{ (e: "close"): void }>();
 
@@ -44,7 +46,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
             <Icon name="close" />
           </button>
         </div>
-        <div class="modal-body scroll">
+        <div class="modal-body scroll" :class="bodyClass">
           <slot />
         </div>
         <div v-if="$slots.footer" class="modal-foot">
