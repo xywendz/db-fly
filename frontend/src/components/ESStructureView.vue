@@ -143,7 +143,6 @@ async function dropIndex() {
     busy.value = true;
     await api.applyScript(conn.value, script);
     store.setStatus(`索引 ${refObj.value.name} 已删除`, "ok");
-    store.invalidateObjects(conn.value, db.value);
     store.closeTab(props.tab.id);
   } catch (e: any) {
     error.value = e?.message ?? String(e);

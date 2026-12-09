@@ -80,6 +80,7 @@ interface Layout {
 }
 
 const LAYOUT_KEY = "db-fly.layout.v1";
+const METADATA_KEY = "db-fly.metadata.v1";
 const defaultLayout: Layout = {
   leftWidth: 272,
   rightWidth: 320,
@@ -95,6 +96,28 @@ function readLayout(): Layout {
     /* localStorage 不可用时忽略 */
   }
   return { ...defaultLayout };
+}
+
+interface MetadataCache {
+  dbCache: Record<string, DatabaseInfo[]>;
+  objectsCache: Record<string, ObjectInfo[]>;
+}
+
+/** 库表元数据只在「打开连接 / 刷新对象」时从后端拉取，其余时间从本地缓存读取。 */
+function readMetadata(): MetadataCache {
+  try {
+    const raw = localStorage.getItem(METADATA_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<MetadataCache>;
+      return {
+        dbCache: parsed.dbCache && typeof parsed.dbCache === "object" ? parsed.dbCache : {},
+        objectsCache: parsed.objectsCache && typeof parsed.objectsCache === "object" ? parsed.objectsCache : {},
+      };
+    }
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+  return { dbCache: {}, objectsCache: {} };
 }
 
 let tabSeq = 0;
@@ -113,9 +136,26 @@ export const useWorkspace = defineStore("workspace", () => {
   const activeDb = ref<string>("");
   const treeQuery = ref("");
 
-  const dbCache = ref<Record<string, DatabaseInfo[]>>({});
-  const objectsCache = ref<Record<string, ObjectInfo[]>>({});
+  const savedMetadata = readMetadata();
+  const dbCache = ref<Record<string, DatabaseInfo[]>>(savedMetadata.dbCache);
+  const objectsCache = ref<Record<string, ObjectInfo[]>>(savedMetadata.objectsCache);
   const objectsLoading = ref<Record<string, boolean>>({});
+
+  let metadataSaveTimer: number | undefined;
+  watch([dbCache, objectsCache], () => {
+    if (metadataSaveTimer !== undefined) window.clearTimeout(metadataSaveTimer);
+    metadataSaveTimer = window.setTimeout(() => {
+      metadataSaveTimer = undefined;
+      try {
+        localStorage.setItem(
+          METADATA_KEY,
+          JSON.stringify({ dbCache: dbCache.value, objectsCache: objectsCache.value }),
+        );
+      } catch {
+        /* 超出配额等场景下静默降级为内存缓存 */
+      }
+    }, 150);
+  }, { deep: true });
 
   const tabs = ref<Tab[]>([]);
   const activeTabId = ref<string>("");
@@ -233,6 +273,14 @@ export const useWorkspace = defineStore("workspace", () => {
     ]);
     connections.value = conns;
     groups.value = grps;
+    // 只清理已不存在连接的元数据；不以连接列表变化为由刷新或清空仍在用的缓存。
+    const live = new Set(conns.map((c) => c.name));
+    for (const name of Object.keys(dbCache.value)) {
+      if (!live.has(name)) delete dbCache.value[name];
+    }
+    for (const key of Object.keys(objectsCache.value)) {
+      if (!live.has(key.split("|")[0])) delete objectsCache.value[key];
+    }
     if (!connections.value.find((c) => c.name === activeConn.value)) {
       activeConn.value = connections.value[0]?.name ?? "";
     }
@@ -312,28 +360,28 @@ export const useWorkspace = defineStore("workspace", () => {
     return (capabilities.value[conn] ?? []).includes(cap);
   }
 
-  function invalidateAll() {
-    dbCache.value = {};
-    objectsCache.value = {};
-    capabilities.value = {};
-    connStatus.value = {};
+  /** 只读取本地缓存，不访问后端。搜索、补全、导入导出等场景均走这里。 */
+  async function loadDatabases(conn: string): Promise<DatabaseInfo[]> {
+    return dbCache.value[conn] ?? [];
   }
 
-  async function loadDatabases(conn: string) {
-    if (dbCache.value[conn]) return dbCache.value[conn];
-    const dbs = await api.listDatabases(conn);
-    dbCache.value[conn] = dbs;
-    connStatus.value[conn] = "on";
-    return dbs;
+  /** 只读取本地缓存，不访问后端。 */
+  async function loadObjects(conn: string, database: string, schema = ""): Promise<ObjectInfo[]> {
+    return objectsCache.value[cacheKey(conn, database, schema)] ?? [];
   }
 
-  async function loadObjects(conn: string, database: string, schema = "") {
+  function cacheKey(conn: string, database: string, schema = "") {
+    return `${conn}|${database}|${schema}`;
+  }
+
+  /** 从后端拉取单个库的对象元数据并覆盖缓存；失败时保留旧缓存，避免树上的数据消失。 */
+  async function refreshObjects(conn: string, database: string, schema = ""): Promise<ObjectInfo[]> {
     const key = cacheKey(conn, database, schema);
-    if (objectsCache.value[key]) return objectsCache.value[key];
     objectsLoading.value[key] = true;
     try {
       const objs = await api.listObjects(conn, database, schema);
       objectsCache.value[key] = objs;
+      connStatus.value[conn] = "on";
       return objs;
     } catch (e) {
       connStatus.value[conn] = "err";
@@ -343,8 +391,45 @@ export const useWorkspace = defineStore("workspace", () => {
     }
   }
 
-  function cacheKey(conn: string, database: string, schema = "") {
-    return `${conn}|${database}|${schema}`;
+  /** 打开连接后后台补齐各库对象数量；限制库数与并发，避免元数据风暴。 */
+  async function refreshConnectionObjects(conn: string, dbs: DatabaseInfo[]) {
+    const kind = connections.value.find((c) => c.name === conn)?.kind;
+    if (kind === "redis") return; // Redis 的键不在树中加载，避免 SCAN 海量键。
+    const targets = dbs.filter((d) => !d.system).slice(0, 40);
+    for (let i = 0; i < targets.length; i += 4) {
+      await Promise.all(
+        targets.slice(i, i + 4).map((d) => refreshObjects(conn, d.name).catch(() => undefined)),
+      );
+    }
+  }
+
+  /**
+   * 打开连接：重新获取该连接的库元数据，并在后台补齐各库对象元数据。
+   * 这是除「刷新对象 / 刷新库表元数据」之外唯一允许更新元数据的入口。
+   */
+  async function openConnection(conn: string): Promise<DatabaseInfo[]> {
+    const dbs = await api.listDatabases(conn);
+    dbCache.value[conn] = dbs;
+    connStatus.value[conn] = "on";
+    void refreshConnectionObjects(conn, dbs);
+    return dbs;
+  }
+
+  /** 手动刷新整个连接的库表元数据，等待对象补齐后再返回。 */
+  async function refreshConnection(conn: string): Promise<DatabaseInfo[]> {
+    const dbs = await api.listDatabases(conn);
+    dbCache.value[conn] = dbs;
+    connStatus.value[conn] = "on";
+    await refreshConnectionObjects(conn, dbs);
+    return dbs;
+  }
+
+  /** 删除连接时同步清理其缓存；其余情况（含同步、保存、DDL）都不清理元数据。 */
+  function removeConnectionCache(conn: string) {
+    delete dbCache.value[conn];
+    for (const k of Object.keys(objectsCache.value)) {
+      if (k === conn || k.startsWith(`${conn}|`)) delete objectsCache.value[k];
+    }
   }
 
   function activate(conn: string) {
@@ -468,7 +553,7 @@ export const useWorkspace = defineStore("workspace", () => {
       dbCache.value[conn] = [...list, { name: dbName } as DatabaseInfo];
     }
     try {
-      await loadObjects(conn, dbName);
+      await refreshObjects(conn, dbName);
     } catch {
       /* 空库或越界下标，忽略 */
     }
@@ -702,10 +787,6 @@ export const useWorkspace = defineStore("workspace", () => {
     activeTabId.value = "";
   }
 
-  function invalidateObjects(conn: string, database: string, schema = "") {
-    delete objectsCache.value[cacheKey(conn, database, schema)];
-  }
-
   function togglePanel(which: "history" | "favorites") {
     rightPanel.value = rightPanel.value === which ? "none" : which;
   }
@@ -750,9 +831,12 @@ export const useWorkspace = defineStore("workspace", () => {
     resolveConfirm,
     loadConnections,
     hasCap,
-    invalidateAll,
     loadDatabases,
     loadObjects,
+    openConnection,
+    refreshConnection,
+    refreshObjects,
+    removeConnectionCache,
     cacheKey,
     activate,
     openQueryTab,
@@ -772,7 +856,6 @@ export const useWorkspace = defineStore("workspace", () => {
     closeTab,
     closeOtherTabs,
     closeAllTabs,
-    invalidateObjects,
     togglePanel,
   };
 });

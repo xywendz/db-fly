@@ -22,6 +22,29 @@ const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
 const settings = useSettings();
 const ws = useWorkspace();
 const draft = ref<UISettings>({ ...settings.state });
+// 设置分组切换仅影响可见性，草稿与同步状态常驻组件，不会因切换而丢失。
+type SettingsTab = "appearance" | "sync" | "data";
+const activeTab = ref<SettingsTab>("appearance");
+
+// 说明统一收进「?」：鼠标移入即显示，浮层挂在 body 上，不受滚动区裁切。
+const tip = ref<{ text: string; x: number; y: number } | null>(null);
+function updateTip(e: Event) {
+  const el = (e.target as HTMLElement | null)?.closest?.(".tip") as HTMLElement | null;
+  if (!el) {
+    tip.value = null;
+    return;
+  }
+  const rect = el.getBoundingClientRect();
+  const half = 150;
+  tip.value = {
+    text: el.dataset.tip || "",
+    x: Math.min(Math.max(rect.left + rect.width / 2, half + 8), window.innerWidth - half - 8),
+    y: rect.top,
+  };
+}
+function hideTip() {
+  tip.value = null;
+}
 
 // ---- GitHub 同步 ----
 const syncStatus = ref<SyncStatus | null>(null);
@@ -231,7 +254,10 @@ async function logout() {
   }
 }
 
-onBeforeUnmount(stopLoginPolling);
+onBeforeUnmount(() => {
+  stopLoginPolling();
+  tip.value = null;
+});
 
 /** 编辑时即时预览；取消 / 关闭时恢复已保存的设置。 */
 watch(draft, (v) => applySettings(v), { deep: true });
@@ -246,6 +272,7 @@ watch(
     } else {
       applySettings(settings.state);
       stopLoginPolling();
+      tip.value = null;
     }
   },
 );
@@ -286,172 +313,170 @@ function save() {
   <Modal
     :open="open"
     title="设置"
-    subtitle="外观、字体与数据浏览偏好 · 修改时即时预览"
+    subtitle="外观、GitHub 同步与数据偏好 · 修改时即时预览"
     width="640px"
+    height="560px"
     :close-on-mask="false"
     @close="cancel"
   >
-    <div class="col" style="gap: 18px">
-      <section>
-        <div class="section-title"><Icon name="sliders" :size="12" /> 外观</div>
-        <div class="field">
-          <label class="field-label">主题</label>
-          <div class="theme-row">
-            <button
-              v-for="o in THEME_OPTIONS"
-              :key="o.value"
-              class="theme-card"
-              :class="{ active: draft.theme === o.value }"
-              @click="draft.theme = o.value"
-            >
-              <span class="swatch" :class="`sw-${o.value}`"></span>
-              <span class="col" style="gap: 2px; align-items: flex-start">
-                <strong>{{ o.label }}</strong>
-                <small class="faint">{{ o.hint }}</small>
-              </span>
-              <Icon v-if="draft.theme === o.value" name="check" :size="14" class="theme-check" />
-            </button>
-          </div>
-        </div>
-
-        <div class="form-grid" style="margin-top: 12px">
-          <div class="field">
-            <label class="field-label">基础字号 <span class="badge badge-accent">{{ draft.fontSize }} px</span></label>
-            <input v-model.number="draft.fontSize" type="range" min="12" max="20" step="1" />
-            <span class="field-hint">作用于按钮、输入框、表格、标签等界面文字</span>
-          </div>
-          <div class="field">
-            <label class="field-label">SQL 编辑器字号 <span class="badge badge-accent">{{ draft.codeFontSize }} px</span></label>
-            <input v-model.number="draft.codeFontSize" type="range" min="11" max="20" step="1" />
-            <span class="field-hint">仅影响 SQL 编辑区与行号</span>
-          </div>
-          <div class="field">
-            <label class="field-label">界面字体</label>
-            <select v-model="draft.fontFamily">
-              <option v-for="o in FONT_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label">等宽字体</label>
-            <select v-model="draft.monoFamily">
-              <option v-for="o in MONO_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label">界面密度</label>
-            <select v-model="draft.density">
-              <option value="comfortable">舒适（默认间距）</option>
-              <option value="compact">紧凑（一屏显示更多行）</option>
-            </select>
-          </div>
-        </div>
-      </section>
-
-      <div class="divider-h"></div>
-
-      <section>
-        <div class="section-title"><Icon name="refresh" :size="12" /> GitHub 同步</div>
-        <template v-if="syncStatus?.logged_in">
-          <div class="sync-row">
-            <span class="sync-label">账号</span>
-            <strong>{{ syncStatus.login || "已登录" }}</strong>
-          </div>
-          <div class="sync-row">
-            <span class="sync-label">状态</span>
-            <span>{{ syncStateText }}</span>
-            <span v-if="syncStatus.last_success_at" class="faint">
-              · 最近成功 {{ syncStatus.last_success_at.replace("T", " ").slice(0, 19) }}
-            </span>
-          </div>
-          <div v-if="syncStatus.last_error" class="sync-error">最近错误：{{ syncStatus.last_error }}</div>
-          <div class="sync-row">
-            <span class="sync-label">Gist ID</span>
-            <input v-model="gistId" class="mono" placeholder="留空由系统自动发现" />
-            <button class="btn btn-sm" :disabled="syncBusy" @click="applyGistId">应用</button>
-          </div>
-          <div class="sync-row">
-            <span class="sync-label">加密口令</span>
-            <input
-              v-model="syncPassword"
-              :type="showPassword ? 'text' : 'password'"
-              autocomplete="new-password"
-              class="mono"
-              :placeholder="storedPassword ? '已设置，输入新口令可更换' : '未设置，输入任意内容启用加密'"
-              @keyup.enter="applySyncPassword"
-            />
-            <button v-if="storedPassword" class="btn btn-sm" @click="toggleShowPassword">
-              {{ showPassword ? "隐藏" : "查看" }}
-            </button>
-            <button class="btn btn-sm" :disabled="syncBusy || !syncPassword" @click="applySyncPassword">应用</button>
-            <button v-if="storedPassword" class="btn btn-sm" :disabled="syncBusy" @click="clearSyncPassword">
-              清除
-            </button>
-          </div>
-          <div class="sync-row">
-            <span class="sync-label">连接密码</span>
-            <label class="check-line">
-              <input
-                type="checkbox"
-                :checked="!!syncStatus.sync_passwords"
-                :disabled="syncBusy"
-                @change="togglePasswordSync(($event.target as HTMLInputElement).checked)"
-              />
-              同步连接密码（仅此项加密）
-            </label>
-          </div>
-          <p class="field-hint">连接、分组与收藏脚本始终明文同步；只有连接密码用上面的口令加密后上传。口令无长度限制，只保存在本机凭证库。</p>
-          <div class="sync-actions">
-            <button class="btn btn-sm" :disabled="syncBusy" @click="syncNow">
-              <Icon name="refresh" :size="13" /> 立即同步
-            </button>
-            <button class="btn btn-sm" @click="logout">退出登录</button>
-          </div>
-          <p class="field-hint">同步连接、分组、收藏脚本；查询历史与偏好不上传，连接密码仅在开启开关后加密上传。Gist 为私有，但 GitHub 的 gist 权限覆盖账号下所有 Gist。</p>
-        </template>
-        <template v-else>
-          <p class="field-hint" style="margin: 0 0 8px">
-            使用 GitHub 设备码授权，把连接与收藏同步到你的私有 Gist；连接密码可选加密同步，查询历史始终留在本机。
-          </p>
-          <div v-if="syncStatus?.last_error" class="sync-error">最近错误：{{ syncStatus.last_error }}</div>
-          <button class="btn btn-primary btn-sm" :disabled="loginSession?.status === 'pending'" @click="startLogin">
-            使用 GitHub 登录
-          </button>
-        </template>
-        <div v-if="loginSession && loginSession.status === 'pending'" class="login-box">
-          <div class="login-box__code">{{ loginSession.user_code }}</div>
-          <div class="login-box__actions">
-            <button class="btn btn-sm" @click="openVerifyUrl"><Icon name="link" :size="13" /> 打开授权页面</button>
-            <button class="btn btn-sm" @click="copyLoginCode"><Icon name="copy" :size="13" /> 复制验证码</button>
-            <button class="btn btn-sm" @click="cancelLogin">取消</button>
-          </div>
-          <p class="field-hint">正在等待授权，完成后会自动关闭；授权码有效期 15 分钟。</p>
-        </div>
-      </section>
-
-      <div class="divider-h"></div>
-
-      <section>
-        <div class="section-title"><Icon name="database" :size="12" /> 数据与操作</div>
-        <div class="form-grid">
-          <div class="field">
-            <label class="field-label">数据页每页行数</label>
-            <input v-model.number="draft.pageSize" type="number" min="10" max="5000" step="10" />
-            <span class="field-hint">10 – 5000，同时同步为查询的默认 max_rows</span>
-          </div>
-          <div class="field">
-            <label class="field-label">危险操作</label>
-            <label class="check-line" style="padding-top: 6px">
-              <input v-model="draft.confirmDangerous" type="checkbox" /> 删除 / 截断前二次确认
-            </label>
-            <span class="field-hint">关闭后危险操作将直接执行，请谨慎使用</span>
-          </div>
-        </div>
-      </section>
-
-      <div class="alert alert-info">
-        <Icon name="info" :size="14" />
-        <span class="grow">设置保存在本机，修改时即时预览，保存后立即生效；分页大小、主题与确认策略会同步到应用配置。</span>
+    <div class="settings-body" @mouseover="updateTip" @mouseout="updateTip" @focusin="updateTip" @focusout="hideTip">
+      <div class="subtabs settings-tabs">
+        <button class="subtab" :class="{ active: activeTab === 'appearance' }" @click="activeTab = 'appearance'">
+          <Icon name="sliders" :size="13" /> 外观
+        </button>
+        <button class="subtab" :class="{ active: activeTab === 'sync' }" @click="activeTab = 'sync'">
+          <Icon name="refresh" :size="13" /> GitHub 同步
+        </button>
+        <button class="subtab" :class="{ active: activeTab === 'data' }" @click="activeTab = 'data'">
+          <Icon name="database" :size="13" /> 数据与操作
+        </button>
       </div>
+
+      <div class="settings-content scroll">
+        <section v-if="activeTab === 'appearance'">
+          <div class="field">
+            <label class="field-label">主题</label>
+            <div class="theme-row">
+              <button
+                v-for="o in THEME_OPTIONS"
+                :key="o.value"
+                class="theme-card"
+                :class="{ active: draft.theme === o.value }"
+                @click="draft.theme = o.value"
+              >
+                <span class="swatch" :class="`sw-${o.value}`"></span>
+                <span class="col" style="gap: 2px; align-items: flex-start">
+                  <strong>{{ o.label }}</strong>
+                  <small class="faint">{{ o.hint }}</small>
+                </span>
+                <Icon v-if="draft.theme === o.value" name="check" :size="14" class="theme-check" />
+              </button>
+            </div>
+          </div>
+
+          <div class="form-grid" style="margin-top: 12px">
+            <div class="field">
+              <label class="field-label">基础字号 <span class="badge badge-accent">{{ draft.fontSize }} px</span><span class="tip" tabindex="0" data-tip="作用于按钮、输入框、表格、标签等界面文字">?</span></label>
+              <input v-model.number="draft.fontSize" type="range" min="12" max="20" step="1" />
+            </div>
+            <div class="field">
+              <label class="field-label">SQL 编辑器字号 <span class="badge badge-accent">{{ draft.codeFontSize }} px</span><span class="tip" tabindex="0" data-tip="仅影响 SQL 编辑区与行号">?</span></label>
+              <input v-model.number="draft.codeFontSize" type="range" min="11" max="20" step="1" />
+            </div>
+            <div class="field">
+              <label class="field-label">界面字体</label>
+              <select v-model="draft.fontFamily">
+                <option v-for="o in FONT_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label">等宽字体</label>
+              <select v-model="draft.monoFamily">
+                <option v-for="o in MONO_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label">界面密度</label>
+              <select v-model="draft.density">
+                <option value="comfortable">舒适（默认间距）</option>
+                <option value="compact">紧凑（一屏显示更多行）</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <section v-else-if="activeTab === 'sync'">
+          <template v-if="syncStatus?.logged_in">
+            <div class="sync-row">
+              <span class="sync-label">账号</span>
+              <strong>{{ syncStatus.login || "已登录" }}</strong>
+            </div>
+            <div class="sync-row">
+              <span class="sync-label">状态</span>
+              <span>{{ syncStateText }}</span>
+              <span v-if="syncStatus.last_success_at" class="faint">
+                · 最近成功 {{ syncStatus.last_success_at.replace("T", " ").slice(0, 19) }}
+              </span>
+            </div>
+            <div v-if="syncStatus.last_error" class="sync-error">最近错误：{{ syncStatus.last_error }}</div>
+            <div class="sync-row">
+              <span class="sync-label">Gist ID</span>
+              <input v-model="gistId" class="mono" placeholder="留空由系统自动发现" />
+              <button class="btn btn-sm" :disabled="syncBusy" @click="applyGistId">应用</button>
+            </div>
+            <div class="sync-row">
+              <span class="sync-label">加密口令<span class="tip" tabindex="0" data-tip="连接、分组与收藏脚本始终明文同步；只有连接密码用上面的口令加密后上传。口令无长度限制，只保存在本机凭证库。">?</span></span>
+              <input
+                v-model="syncPassword"
+                :type="showPassword ? 'text' : 'password'"
+                autocomplete="new-password"
+                class="mono"
+                :placeholder="storedPassword ? '已设置，输入新口令可更换' : '未设置，输入任意内容启用加密'"
+                @keyup.enter="applySyncPassword"
+              />
+              <button v-if="storedPassword" class="btn btn-sm" @click="toggleShowPassword">
+                {{ showPassword ? "隐藏" : "查看" }}
+              </button>
+              <button class="btn btn-sm" :disabled="syncBusy || !syncPassword" @click="applySyncPassword">应用</button>
+              <button v-if="storedPassword" class="btn btn-sm" :disabled="syncBusy" @click="clearSyncPassword">
+                清除
+              </button>
+            </div>
+            <div class="sync-row">
+              <span class="sync-label">连接密码<span class="tip" tabindex="0" data-tip="同步连接、分组、收藏脚本；查询历史与偏好不上传，连接密码仅在开启开关后加密上传。Gist 为私有，但 GitHub 的 gist 权限覆盖账号下所有 Gist。">?</span></span>
+              <label class="check-line">
+                <input
+                  type="checkbox"
+                  :checked="!!syncStatus.sync_passwords"
+                  :disabled="syncBusy"
+                  @change="togglePasswordSync(($event.target as HTMLInputElement).checked)"
+                />
+                同步连接密码（仅此项加密）
+              </label>
+            </div>
+            <div class="sync-actions">
+              <button class="btn btn-sm" :disabled="syncBusy" @click="syncNow">
+                <Icon name="refresh" :size="13" /> 立即同步
+              </button>
+              <button class="btn btn-sm" @click="logout">退出登录</button>
+            </div>
+          </template>
+          <template v-else>
+            <div v-if="syncStatus?.last_error" class="sync-error">最近错误：{{ syncStatus.last_error }}</div>
+            <div class="row" style="gap: 8px; align-items: center">
+              <button class="btn btn-primary btn-sm" :disabled="loginSession?.status === 'pending'" @click="startLogin">
+                使用 GitHub 登录
+              </button>
+              <span class="tip" tabindex="0" data-tip="使用 GitHub 设备码授权，把连接与收藏同步到你的私有 Gist；连接密码可选加密同步，查询历史始终留在本机。">?</span>
+            </div>
+          </template>
+          <div v-if="loginSession && loginSession.status === 'pending'" class="login-box">
+            <div class="login-box__code">{{ loginSession.user_code }}</div>
+            <div class="login-box__actions">
+              <button class="btn btn-sm" @click="openVerifyUrl"><Icon name="link" :size="13" /> 打开授权页面</button>
+              <button class="btn btn-sm" @click="copyLoginCode"><Icon name="copy" :size="13" /> 复制验证码</button>
+              <button class="btn btn-sm" @click="cancelLogin">取消</button>
+              <span class="tip" tabindex="0" data-tip="正在等待授权，完成后会自动关闭；授权码有效期 15 分钟。">?</span>
+            </div>
+          </div>
+        </section>
+
+        <section v-else>
+          <div class="form-grid">
+            <div class="field">
+              <label class="field-label">数据页每页行数<span class="tip" tabindex="0" data-tip="10 – 5000，同时同步为查询的默认 max_rows">?</span></label>
+              <input v-model.number="draft.pageSize" type="number" min="10" max="5000" step="10" />
+            </div>
+            <div class="field">
+              <label class="field-label">危险操作<span class="tip" tabindex="0" data-tip="关闭后危险操作将直接执行，请谨慎使用">?</span></label>
+              <label class="check-line" style="padding-top: 6px">
+                <input v-model="draft.confirmDangerous" type="checkbox" /> 删除 / 截断前二次确认
+              </label>
+            </div>
+          </div>
+        </section>
+      </div>
+
     </div>
 
     <template #footer>
@@ -461,9 +486,38 @@ function save() {
       <button class="btn btn-primary" @click="save"><Icon name="save" :size="13" /> 保存设置</button>
     </template>
   </Modal>
+
+  <Teleport to="body">
+    <div
+      v-if="tip"
+      class="settings-tip"
+      :style="{ left: `${tip.x}px`, top: `${tip.y}px` }"
+    >{{ tip.text }}</div>
+  </Teleport>
 </template>
 
 <style scoped>
+/* 弹窗高度固定：标签栏与底部提示常驻，内容区独立滚动，切换标签不弹窗高度不变。 */
+.settings-body { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.settings-tabs { flex-shrink: 0; }
+.settings-tabs .subtab { display: inline-flex; align-items: center; gap: 6px; }
+.settings-content { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 2px 2px 0; }
+.settings-footnote { display: flex; align-items: center; gap: 6px; flex-shrink: 0; padding-top: 10px; font-size: var(--fs-xxs); }
+.tip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; margin-left: 5px; border-radius: 50%;
+  border: 1px solid var(--border-strong); color: var(--text-faint);
+  font-size: 10px; font-weight: 700; line-height: 1; cursor: help;
+  vertical-align: middle; flex-shrink: 0; outline: none;
+}
+.tip:hover, .tip:focus { color: var(--accent-hover); border-color: var(--accent); background: var(--accent-soft); }
+.settings-tip {
+  position: fixed; z-index: 300; transform: translate(-50%, calc(-100% - 10px));
+  max-width: 300px; padding: 8px 10px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text);
+  box-shadow: var(--shadow); font-size: var(--fs-xs); line-height: 1.55;
+  white-space: normal; pointer-events: none;
+}
 .theme-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .theme-card {
   display: flex; align-items: center; gap: 9px; position: relative;
@@ -482,9 +536,10 @@ function save() {
 input[type="range"] { padding: 0; border: 0; background: transparent; accent-color: var(--accent); cursor: pointer; width: 100%; }
 input[type="range"]:focus { box-shadow: none; }
 section { min-width: 0; }
-.sync-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: var(--fs-xs); }
+.sync-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; padding: 4px 0; font-size: var(--fs-xs); }
 .sync-row input { flex: 1; min-width: 0; }
-.sync-label { width: 72px; flex-shrink: 0; color: var(--text-dim); }
+.sync-label { display: inline-flex; align-items: center; min-width: 72px; flex-shrink: 0; white-space: nowrap; color: var(--text-dim); }
+.sync-label .tip { margin-left: 4px; }
 .sync-error { padding: 5px 0; color: var(--danger); font-size: var(--fs-xxs); word-break: break-all; }
 .sync-actions { display: flex; gap: 8px; padding-top: 8px; }
 .login-box {
@@ -492,5 +547,5 @@ section { min-width: 0; }
   border-radius: var(--radius-sm); background: var(--accent-soft);
 }
 .login-box__code { font-size: 20px; font-weight: 700; letter-spacing: .12em; text-align: center; margin-bottom: 8px; }
-.login-box__actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.login-box__actions { display: flex; flex-wrap: nowrap; gap: 8px; justify-content: center; }
 </style>

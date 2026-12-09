@@ -14,8 +14,38 @@ const emit = defineEmits<{
   (e: "edit-conn", c: ConnectionConfig | null, group?: string): void;
 }>();
 
-const expandedConns = ref<Record<string, boolean>>({});
-const expandedDbs = ref<Record<string, boolean>>({});
+// 连接 / 库的展开状态属于表现层偏好，与元数据一并持久化：
+// 重启后树保持原样，用户看到的是上次打开连接时保存的库表数据。
+const NODE_OPEN_KEY = "db-fly.tree.nodes.v1";
+function readNodeOpen(): { conns: Record<string, boolean>; dbs: Record<string, boolean> } {
+  try {
+    const raw = localStorage.getItem(NODE_OPEN_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<{ conns: Record<string, boolean>; dbs: Record<string, boolean> }>;
+      return {
+        conns: parsed.conns && typeof parsed.conns === "object" ? parsed.conns : {},
+        dbs: parsed.dbs && typeof parsed.dbs === "object" ? parsed.dbs : {},
+      };
+    }
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+  return { conns: {}, dbs: {} };
+}
+const savedNodeOpen = readNodeOpen();
+const expandedConns = ref<Record<string, boolean>>(savedNodeOpen.conns);
+const expandedDbs = ref<Record<string, boolean>>(savedNodeOpen.dbs);
+watch([expandedConns, expandedDbs], () => {
+  try {
+    localStorage.setItem(
+      NODE_OPEN_KEY,
+      JSON.stringify({ conns: expandedConns.value, dbs: expandedDbs.value }),
+    );
+  } catch {
+    /* 忽略 */
+  }
+}, { deep: true });
+
 const menu = ref({ open: false, x: 0, y: 0, items: [] as MenuItem[] });
 const loadingConns = ref<Record<string, boolean>>({});
 // 当前选中的树节点标识：连接 c:name / 库 d:conn|db / 对象 o:conn|db|name。
@@ -89,33 +119,7 @@ onMounted(() => {
   store.loadOpenConns().catch(() => {});
 });
 
-// 搜索时按需补齐库/对象缓存（带防抖与数量上限，避免元数据风暴）。
-let searchTimer: number | undefined;
-watch(q, (value) => {
-  if (searchTimer) window.clearTimeout(searchTimer);
-  if (!value) return;
-  searchTimer = window.setTimeout(async () => {
-    let budget = 12;
-    for (const c of store.connections) {
-      try {
-        const dbs = await store.loadDatabases(c.name);
-        for (const db of dbs) {
-          if (budget <= 0) break;
-          budget -= 1;
-          // Redis 键规模可能极大，搜索时也不在树中加载全部键。
-          if (connKind(c.name) === "redis") continue;
-          try {
-            await store.loadObjects(c.name, db.name);
-          } catch {
-            /* 单个库不可用不阻断搜索 */
-          }
-        }
-      } catch {
-        /* 连接不可用 */
-      }
-    }
-  }, 320);
-});
+// 搜索只过滤已持久化的元数据，不触发后端请求；过滤逻辑见下方 visible* 方法。
 
 function connOpen(name: string) {
   return q.value ? true : !!expandedConns.value[name];
@@ -383,21 +387,6 @@ function menuGroup(e: MouseEvent, name: string) {
   openMenu(e, items);
 }
 
-/** 展开连接后后台补齐各库对象数量；限制库数与并发，避免元数据风暴。 */
-async function preloadObjectCounts(conn: string) {
-  if (connKind(conn) === "redis") return;
-  const targets = (store.dbCache[conn] || [])
-    .filter((d) => !d.system)
-    .filter((d) => {
-      const key = store.cacheKey(conn, d.name);
-      return !store.objectsCache[key] && !store.objectsLoading[key];
-    })
-    .slice(0, 40);
-  for (let i = 0; i < targets.length; i += 4) {
-    await Promise.all(targets.slice(i, i + 4).map((d) => store.loadObjects(conn, d.name).catch(() => {})));
-  }
-}
-
 async function toggleConn(c: ConnectionConfig) {
   selectedKey.value = `c:${c.name}`;
   if (q.value) return;
@@ -407,8 +396,8 @@ async function toggleConn(c: ConnectionConfig) {
   if (!open) return;
   loadingConns.value[c.name] = true;
   try {
-    await store.loadDatabases(c.name);
-    void preloadObjectCounts(c.name);
+    // 每次打开连接都重新获取库表元数据并持久化；其余操作只读缓存。
+    await store.openConnection(c.name);
   } catch (e: any) {
     store.setStatus(e?.message ?? "加载数据库失败", "error");
   } finally {
@@ -453,29 +442,22 @@ function collapseAll() {
   persistGroupOpen();
 }
 async function refreshAll() {
-  store.invalidateAll();
+  // 连接列表与元数据解耦：库表元数据只在打开连接或刷新对象时更新。
   await store.loadConnections();
-  store.setStatus("连接与元数据已刷新", "ok");
+  store.setStatus("连接列表已刷新", "ok");
 }
 async function refreshConn(name: string) {
-  delete store.dbCache[name];
-  delete store.objectsCache[name];
-  for (const k of Object.keys(store.objectsCache)) {
-    if (k.startsWith(`${name}|`)) delete store.objectsCache[k];
-  }
   try {
-    await store.loadDatabases(name);
-    void preloadObjectCounts(name);
-    store.setStatus(`已刷新 ${name}`, "ok");
+    await store.refreshConnection(name);
+    store.setStatus(`已刷新 ${name} 的库表元数据`, "ok");
   } catch (e: any) {
     store.setStatus(e?.message ?? "刷新失败", "error");
   }
   store.loadOpenConns().catch(() => {});
 }
 async function refreshObjects(conn: string, db: string) {
-  store.invalidateObjects(conn, db);
   try {
-    await store.loadObjects(conn, db);
+    await store.refreshObjects(conn, db);
     store.setStatus(`已刷新 ${db} 的对象`, "ok");
   } catch (e: any) {
     store.setStatus(e?.message ?? "刷新失败", "error");
@@ -512,7 +494,7 @@ async function removeConn(c: ConnectionConfig) {
   try {
     await api.removeConnection(c.name);
     for (const t of store.tabs.filter((x) => x.conn === c.name)) store.closeTab(t.id);
-    store.invalidateAll();
+    store.removeConnectionCache(c.name);
     await store.loadConnections();
     store.setStatus(`已删除连接 ${c.name}`, "ok");
   } catch (e: any) {
@@ -875,7 +857,7 @@ async function menuConn(e: MouseEvent, c: ConnectionConfig) {
 
   // 分组顺序：刷新 → 新建/打开 → 数据 → 管理 → 危险 → 复制。
   appendMenuGroup(items, [
-    { label: "刷新数据库", icon: "refresh", action: () => refreshConn(c.name) },
+    { label: "刷新库表元数据", icon: "refresh", action: () => refreshConn(c.name) },
   ]);
 
   const create: MenuItem[] = [
@@ -1144,7 +1126,7 @@ function objIcon(o: ObjectInfo) {
       <button class="btn btn-icon" title="全部折叠" @click="collapseAll">
         <Icon name="chevrons-left" :size="14" />
       </button>
-      <button class="btn btn-icon" title="刷新全部" @click="refreshAll">
+      <button class="btn btn-icon" title="刷新连接列表（库表元数据请在打开连接或刷新对象时更新）" @click="refreshAll">
         <Icon name="refresh" :size="14" />
       </button>
       <button class="btn btn-icon" title="折叠资源管理器" @click="store.leftCollapsed = true">

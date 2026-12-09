@@ -276,7 +276,6 @@ async function apply() {
   try {
     await api.applyScript(props.tab.conn, script);
     store.setStatus("表结构已更新", "ok");
-    store.invalidateObjects(props.tab.conn, refObj.value.database, refObj.value.schema);
     await load();
   } catch (e: any) {
     error.value = e?.message ?? String(e);
@@ -321,7 +320,6 @@ async function applyWithConfirm(title: string, warning: string, script: Script, 
   try {
     await api.applyScript(props.tab.conn, script);
     store.setStatus(`${title} 已执行`, "ok");
-    store.invalidateObjects(props.tab.conn, refObj.value.database, refObj.value.schema);
     return true;
   } catch (e: any) {
     error.value = e?.message ?? String(e);

@@ -282,7 +282,6 @@ async function submit() {
     });
     if (!ok) return;
     await api.applyScript(connName.value, script);
-    store.invalidateObjects(connName.value, dbName.value);
     store.setStatus(isAlter.value ? `表 ${tableName.value} 结构已更新` : `表 ${tableName.value} 已创建`, "ok");
     error.value = "";
     created.value = !isAlter.value;

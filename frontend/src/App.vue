@@ -205,7 +205,7 @@ onMounted(() => {
   window.addEventListener("focus", onWindowFocus);
   syncOffs.push(onEvent<SyncEvent>("sync:state", (event) => { syncStatus.value = event; }));
   syncOffs.push(onEvent<SyncAppliedEvent>("sync:applied", () => {
-    store.invalidateAll();
+    // 同步只影响连接配置与收藏；已持久化的库表元数据保持不变，避免无端消失。
     void store.loadConnections();
     store.favoritesRev += 1;
   }));
@@ -358,7 +358,7 @@ onUnmounted(() => {
       :editing="connDialog.editing"
       :group="connDialog.group"
       @close="connDialog.open = false"
-      @saved="store.invalidateAll(); store.loadConnections()"
+      @saved="store.loadConnections()"
     />
     <SettingsDialog
       :open="settingsOpen"

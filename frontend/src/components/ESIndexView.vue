@@ -134,8 +134,6 @@ async function apply() {
     await api.applyScript(props.tab.conn, script.value);
     applied.value = true;
     script.value = null;
-    store.invalidateObjects(props.tab.conn, db);
-    delete (store.dbCache as Record<string, any>)[props.tab.conn];
     store.notify(`索引 ${physical.value} 创建成功`, "ok");
   } catch (e: any) {
     error.value = e?.message ?? String(e);
@@ -182,8 +180,6 @@ async function applyModify() {
     await api.applyScript(props.tab.conn, script.value);
     applied.value = true;
     script.value = null;
-    store.invalidateObjects(props.tab.conn, db);
-    delete (store.dbCache as Record<string, any>)[props.tab.conn];
     store.notify(`索引 ${physical.value} 的 mapping 已更新`, "ok");
   } catch (e: any) {
     error.value = e?.message ?? String(e);

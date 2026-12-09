@@ -8,6 +8,8 @@ const props = withDefaults(
     title: string;
     subtitle?: string;
     width?: string;
+    /** 需要固定高度的弹窗可传入，内容超出时由内部滚动区处理，避免切换页签时弹窗伸缩。 */
+    height?: string;
     /** 表单类弹窗可关闭遮罩关闭，避免误点弹窗外丢失已填内容。 */
     closeOnMask?: boolean;
     closeOnEsc?: boolean;
@@ -32,7 +34,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 <template>
   <Teleport to="body">
     <div v-if="open" class="modal-mask" @click.self="onMaskClick">
-      <div class="modal" :style="{ width }" role="dialog" aria-modal="true">
+      <div class="modal" :style="{ width, ...(height ? { height } : {}) }" role="dialog" aria-modal="true">
         <div class="modal-head">
           <div class="grow">
             <h3>{{ title }}</h3>
