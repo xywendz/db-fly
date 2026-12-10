@@ -30,6 +30,25 @@ const settings = useSettings();
 const maxRows = ref(settings.state.pageSize);
 const page = ref(1);
 const showFilters = ref(false);
+// 过滤 / 排序区的问号提示：用 fixed 定位，避免被 .tdv 的 overflow:hidden 裁掉。
+const filterTip = ref<{ text: string; x: number; y: number } | null>(null);
+function showFilterTip(e: Event) {
+  const el = (e.target as HTMLElement | null)?.closest?.(".filter-tip") as HTMLElement | null;
+  if (!el) {
+    filterTip.value = null;
+    return;
+  }
+  const rect = el.getBoundingClientRect();
+  const half = 150;
+  filterTip.value = {
+    text: el.dataset.tip || "",
+    x: Math.min(Math.max(rect.left + rect.width / 2, half + 8), window.innerWidth - half - 8),
+    y: rect.top,
+  };
+}
+function hideFilterTip() {
+  filterTip.value = null;
+}
 const conditions = ref<FilterCondition[]>([]);
 const sorts = ref<SortTerm[]>([]);
 const schema = ref<TableSchema | null>(null);
@@ -538,16 +557,22 @@ async function deleteDocByIndex(i: number) {
       </span>
     </div>
 
-    <div v-if="showFilters" class="filter-card card">
+    <div
+      v-if="showFilters"
+      class="filter-card card"
+      @mouseover="showFilterTip"
+      @mouseout="hideFilterTip"
+      @focusin="showFilterTip"
+      @focusout="hideFilterTip"
+    >
       <div class="card-head">
         <Icon name="filter" :size="14" />
         <h4>过滤条件</h4>
+        <span class="filter-tip" tabindex="0" data-tip="未添加条件、或条件未启用/未填写完整时，返回全部数据（仍受每页行数限制）。">?</span>
         <span class="grow"></span>
         <button class="btn btn-sm" @click="addCond"><Icon name="plus" :size="12" /> 添加条件</button>
       </div>
       <div class="card-body col" style="gap: 6px">
-        <div v-if="!conditions.length" class="faint" style="font-size: 11px">无条件 · 返回全部数据（受每页行数限制）</div>
-        <div v-else-if="!activeConditions.length" class="faint" style="font-size: 11px">条件均未启用或未填写完整 · 返回全部数据</div>
         <div v-for="(c, i) in conditions" :key="'c' + i" class="row condition-row" :class="{ 'cond-off': c.enabled === false }" style="gap: 6px">
           <select v-if="i > 0" v-model="c.join" style="width: 78px">
             <option value="AND">AND</option><option value="OR">OR</option>
@@ -570,10 +595,10 @@ async function deleteDocByIndex(i: number) {
         <div class="row">
           <Icon name="sort" :size="14" />
           <h4 style="font-size: 12px">排序</h4>
+          <span class="filter-tip" tabindex="0" data-tip="未添加排序时按数据库默认顺序返回；可添加多列，按从上到下的顺序依次排序。">?</span>
           <span class="grow"></span>
           <button class="btn btn-sm" @click="addSort"><Icon name="plus" :size="12" /> 添加排序</button>
         </div>
-        <div v-if="!sorts.length" class="faint" style="font-size: 11px">不排序 · 使用数据库默认顺序</div>
         <div v-for="(s, i) in sorts" :key="'s' + i" class="row" style="gap: 6px">
           <span class="dim" style="width: 78px">ORDER BY</span>
           <FieldSelect v-model="s.column" :fields="colNames" placeholder="模糊搜索列…" width="160px" />
@@ -588,10 +613,16 @@ async function deleteDocByIndex(i: number) {
           </button>
           <button class="btn btn-sm" @click="clearFilters">清空条件</button>
           <span class="grow"></span>
-          <span class="faint" style="font-size: 11px">列选项来自最近一次加载的结果集，支持模糊实时搜索（如输入 usr 匹配 user_name）</span>
+          <span class="filter-tip" tabindex="0" data-tip="列选项来自最近一次加载的结果集，支持模糊实时搜索（如输入 usr 匹配 user_name）。">?</span>
         </div>
       </div>
     </div>
+
+    <div
+      v-if="filterTip"
+      class="filter-tip-pop"
+      :style="{ left: filterTip.x + 'px', top: filterTip.y + 'px' }"
+    >{{ filterTip.text }}</div>
 
     <div class="toolbar edit-bar">
       <button v-if="!isDocument" class="btn btn-sm" :disabled="!colNames.length" title="在表格下方增加一行空行" @click="addDraftRow">
@@ -690,6 +721,22 @@ async function deleteDocByIndex(i: number) {
 .filter-card .card-body { padding: 10px; }
 .filter-card .condition-row > :not(.cond-toggle) { transition: opacity .15s; }
 .filter-card .condition-row.cond-off > :not(.cond-toggle) { opacity: .45; }
+/* 过滤 / 排序区的问号提示：样式与设置页保持一致，气泡用 fixed 避免被面板裁切 */
+.filter-tip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; margin-left: 5px; border-radius: 50%;
+  border: 1px solid var(--border-strong); color: var(--text-faint);
+  font-size: 10px; font-weight: 700; line-height: 1; cursor: help;
+  vertical-align: middle; flex-shrink: 0; outline: none;
+}
+.filter-tip:hover, .filter-tip:focus { color: var(--accent-hover); border-color: var(--accent); background: var(--accent-soft); }
+.filter-tip-pop {
+  position: fixed; z-index: 300; transform: translate(-50%, calc(-100% - 10px));
+  max-width: 300px; padding: 8px 10px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text);
+  box-shadow: var(--shadow); font-size: var(--fs-xs); line-height: 1.55;
+  white-space: normal; pointer-events: none;
+}
 .edit-bar { padding: 6px 9px; }
 .preview-box { flex-shrink: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 9px 11px; }
 .preview-box pre { max-height: 150px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 9px; font-size: 11px; line-height: 1.6; }
