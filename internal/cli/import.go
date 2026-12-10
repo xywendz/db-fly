@@ -20,7 +20,8 @@ func (c *cli) importCmd() *cobra.Command {
 		Aliases: []string{"load"},
 		Short:   "导入 SQL 脚本或 CSV/TSV/Excel/JSON 数据",
 		Long: "SQL 文件按语句顺序执行；结构化文件按列名转成参数化插入，由各数据库模块生成方言。\n" +
-			"默认首行为表头（Excel 默认第一个工作表）；导入前请先用 --dry-run 预览生成语句。",
+			"默认首行为表头（Excel 默认第一个工作表）；导入前请先用 --dry-run 预览生成语句。\n" +
+			"追加 --transaction 可让整个导入在一个事务内完成：任一条语句失败即整体回滚，不留半截数据。",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !dryRun && !yes {
 				return fmt.Errorf("导入会写入数据，请先用 --dry-run 预览，确认后追加 --yes")
@@ -58,7 +59,7 @@ func (c *cli) importCmd() *cobra.Command {
 	cmd.Flags().StringVar(&sheet, "sheet", "", "Excel 工作表名（默认第一个）")
 	cmd.Flags().BoolVar(&header, "header", true, "表格文件首行是列名")
 	cmd.Flags().IntVar(&batch, "batch", 0, "每批写入条数（默认 200）")
-	cmd.Flags().BoolVar(&transaction, "transaction", false, "每批使用事务（模块支持时生效）")
+	cmd.Flags().BoolVar(&transaction, "transaction", false, "整个导入使用一个事务（模块支持时生效，任一语句失败则整体回滚）")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "只预览生成的语句，不写入")
 	cmd.Flags().BoolVar(&yes, "yes", false, "显式确认写入")
 	_ = cmd.MarkFlagRequired("conn")

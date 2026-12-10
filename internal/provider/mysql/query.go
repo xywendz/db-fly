@@ -103,6 +103,35 @@ func (e *queryExecutor) Exec(ctx context.Context, statement, database string) (d
 	}, nil
 }
 
+// txConn 取得独占连接并切换到目标库，供事务批量执行使用。
+// 与 acquire 的区别：即使目标库就是默认库也返回独占连接，保证事务绑定在同一条连接上。
+func (e *queryExecutor) txConn(ctx context.Context, database string) (*sql.Conn, error) {
+	conn, err := e.db.Conn(ctx)
+	if err != nil {
+		return nil, mapQueryError(err)
+	}
+	if database != "" && database != e.cfg.Database {
+		quoted, err := quoteIdent(database)
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		if _, err := conn.ExecContext(ctx, "USE "+quoted); err != nil {
+			_ = conn.Close()
+			return nil, mapQueryError(err)
+		}
+	}
+	return conn, nil
+}
+
+// ExecInTransaction 实现 domain.TxStatementRunner：整篇 SQL 脚本在同一事务内执行。
+// 注意 MySQL 的 DDL（CREATE / ALTER / DROP / TRUNCATE）会隐式提交，无法随事务回滚。
+func (e *queryExecutor) ExecInTransaction(ctx context.Context, statements []string, database string,
+	onBefore func(index int, statement string)) (domain.TxExecResult, error) {
+	acquire := func(ctx context.Context) (*sql.Conn, error) { return e.txConn(ctx, database) }
+	return sqlkit.ExecInTransaction(ctx, acquire, statements, onBefore, mapQueryError)
+}
+
 func (e *queryExecutor) Explain(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
 	if _, err := prepareStatement(q); err != nil {
 		return nil, err

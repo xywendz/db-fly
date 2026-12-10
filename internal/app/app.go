@@ -69,7 +69,20 @@ func (a *App) mutateConfig(fn func(*config.Config) error) error {
 	if err := fn(cfg); err != nil {
 		return err
 	}
-	return a.Config.Save(cfg)
+	return a.saveConfig(cfg)
+}
+
+// saveConfig 保存配置，并在同步数据真的变化时排一次同步。
+// 所有写配置的路径都要经过这里，否则「本地改了连接/收藏」不会同步到远端；
+// 是否真的触发由同步模块比对指纹决定（改主题、字号这类本机偏好不会触发）。
+func (a *App) saveConfig(cfg *config.Config) error {
+	if err := a.Config.Save(cfg); err != nil {
+		return err
+	}
+	if a.sync != nil {
+		a.sync.NotifyConfigSaved(cfg)
+	}
+	return nil
 }
 
 // mutateHistory 串行化查询历史的读改写；它与配置存储使用独立文件和独立锁。

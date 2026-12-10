@@ -64,7 +64,9 @@ type ImportProgress struct {
 // ImportProgressFunc 接收导入进度快照。回调不应阻塞或依赖导入结果。
 type ImportProgressFunc func(ImportProgress)
 
-const maxImportProgressSQLBytes = 300
+// maxImportProgressSQLBytes 限制单条进度事件里回显的 SQL 长度：
+// 导入页的「执行历史」逐条滚动显示，太长会拖慢事件推送，完整语句仍保留在导入历史中。
+const maxImportProgressSQLBytes = 1000
 
 // ImportOutcome 汇总一次导入。Result.Applied 为实际写入的语句/文档数。
 type ImportOutcome struct {
@@ -143,6 +145,30 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 		return out, nil
 	}
 
+	// 事务导入：整个文件一次性提交，任一行失败即整体回滚。
+	// 仅在用户勾选事务且模块声明了事务能力时启用，否则保持按批提交。
+	if opts.Transaction {
+		s, sessErr := a.Session(ctx, conn)
+		if sessErr != nil {
+			return out, sessErr
+		}
+		if s.Capabilities().Has(domain.CapTransactions) {
+			res, err := a.applyDataEdit(ctx, conn, domain.EditRequest{
+				Ref: ref, Edits: edits, Transaction: true, Documents: rawDocs,
+			}, false)
+			executed = append(executed, res.Statements...)
+			if err != nil {
+				wrapped := fmt.Errorf("导入失败（已整体回滚）: %w", err)
+				a.logImport(conn, ref, path, out, executed, wrapped)
+				return out, wrapped
+			}
+			out.Result.Applied = res.Applied
+			out.Result.Statements = trimStrings(res.Statements, 20)
+			a.logImport(conn, ref, path, out, executed, nil)
+			return out, nil
+		}
+	}
+
 	for start := 0; start < len(edits); start += opts.BatchSize {
 		end := minInt(start+opts.BatchSize, len(edits))
 		res, err := a.applyDataEdit(ctx, conn, domain.EditRequest{
@@ -185,9 +211,25 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 		out.Preview = trimStrings(statements, 20)
 		return out, nil
 	}
+	c, err := a.cfgOf(conn)
+	if err != nil {
+		return ImportOutcome{}, err
+	}
+	// 只读连接在执行前一次性校验整篇脚本：避免执行到中途才发现写语句。
+	if c.ReadOnly {
+		for _, stmt := range statements {
+			if err := CheckReadOnly(stmt); err != nil {
+				return out, err
+			}
+		}
+	}
+	s, err := a.Session(ctx, conn)
+	if err != nil {
+		return ImportOutcome{}, err
+	}
 	executed := make([]string, 0, len(statements))
 	file := filepath.Base(path)
-	report := func(stage ImportProgressStage, index int, stmt string, importErr error) {
+	report := func(stage ImportProgressStage, index, applied int, stmt string, importErr error) {
 		if opts.OnProgress == nil {
 			return
 		}
@@ -200,7 +242,7 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 			Stage:     stage,
 			Index:     index,
 			Total:     len(statements),
-			Applied:   out.Result.Applied,
+			Applied:   applied,
 			SQL:       summary,
 			Truncated: truncated,
 		}
@@ -209,15 +251,45 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 		}
 		opts.OnProgress(progress)
 	}
-	report(ImportProgressStarted, 0, "", nil)
+	report(ImportProgressStarted, 0, 0, "", nil)
+
+	// 事务导入：整篇脚本一个事务，任一条语句失败即整体回滚。
+	if runner, ok := s.Query().(domain.TxStatementRunner); ok &&
+		opts.Transaction && s.Capabilities().Has(domain.CapTransactions) {
+		current := 0
+		res, err := runner.ExecInTransaction(ctx, statements, ref.Database,
+			func(index int, stmt string) {
+				current = index
+				// 事务内已执行（尚未提交）的条数即 index-1，UI 可据此显示进度。
+				report(ImportProgressExecuting, index, index-1, stmt, nil)
+			})
+		executed = append(executed, res.Statements...)
+		if err != nil {
+			failed := current
+			if failed <= 0 {
+				failed = len(executed) + 1
+			}
+			wrapped := fmt.Errorf("第 %d 条语句执行失败（已整体回滚）: %w", failed, err)
+			report(ImportProgressFailed, failed, 0, statementAt(statements, failed), wrapped)
+			a.logImport(conn, ref, path, out, executed, wrapped)
+			return out, wrapped
+		}
+		out.Result.Applied = res.Applied
+		out.Result.Statements = trimStrings(res.Statements, 20)
+		report(ImportProgressSucceeded, len(statements), res.Applied, "", nil)
+		a.logImport(conn, ref, path, out, executed, nil)
+		return out, nil
+	}
+
+	// 逐条自动提交：模块不支持事务，或用户显式关闭了事务。
 	for i, stmt := range statements {
 		// 在真正写入数据库之前上报，UI 看到的就是“当前正在执行”的语句。
-		report(ImportProgressExecuting, i+1, stmt, nil)
+		report(ImportProgressExecuting, i+1, out.Result.Applied, stmt, nil)
 		res, err := a.execStatement(ctx, conn, stmt, ref.Database, false)
 		executed = append(executed, stmt)
 		if err != nil {
 			wrapped := fmt.Errorf("第 %d 条语句执行失败: %w", i+1, err)
-			report(ImportProgressFailed, i+1, stmt, wrapped)
+			report(ImportProgressFailed, i+1, out.Result.Applied, stmt, wrapped)
 			a.logImport(conn, ref, path, out, executed, wrapped)
 			return out, wrapped
 		}
@@ -226,9 +298,17 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 			out.Result.Statements = append(out.Result.Statements, res.Statement)
 		}
 	}
-	report(ImportProgressSucceeded, len(statements), "", nil)
+	report(ImportProgressSucceeded, len(statements), out.Result.Applied, "", nil)
 	a.logImport(conn, ref, path, out, executed, nil)
 	return out, nil
+}
+
+// statementAt 返回第 index 条语句（1 起）；越界时返回空串，供失败事件回显。
+func statementAt(statements []string, index int) string {
+	if index <= 0 || index > len(statements) {
+		return ""
+	}
+	return statements[index-1]
 }
 
 // logImport 记录导入的审计与历史。历史里保存实际执行的语句文本（按上限裁剪），

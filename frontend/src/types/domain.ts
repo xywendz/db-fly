@@ -394,6 +394,8 @@ export interface SyncStatus {
   password_enabled?: boolean;
   /** 是否同步加密后的连接密码。 */
   sync_passwords?: boolean;
+  /** GitHub API 限流的恢复时间；在此之前后端不会发起任何同步请求。 */
+  rate_limited_until?: string;
 }
 
 export interface LoginSession {

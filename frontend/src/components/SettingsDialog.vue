@@ -100,11 +100,26 @@ let loginTimer = 0;
 const syncStateText = computed(() => {
   switch (syncStatus.value?.state) {
     case "syncing": return "正在同步";
-    case "error": return "同步失败，等待重试";
+    case "error": return rateLimited.value ? "等待限流恢复" : "同步失败，等待重试";
     case "login": return "等待 GitHub 授权";
     case "idle": return "已就绪";
     default: return "未登录";
   }
+});
+
+// GitHub 限流窗口：后端在该时间点之前不会发起任何请求，界面同步禁用「立即同步」。
+const rateLimitedUntil = computed(() => {
+  const raw = syncStatus.value?.rate_limited_until;
+  if (!raw) return null;
+  const at = new Date(raw);
+  return Number.isNaN(at.getTime()) || at.getTime() <= Date.now() ? null : at;
+});
+const rateLimited = computed(() => rateLimitedUntil.value !== null);
+const rateLimitText = computed(() => {
+  const at = rateLimitedUntil.value;
+  if (!at) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
 });
 
 function errorMessage(e: unknown): string {
@@ -454,7 +469,7 @@ function save() {
         <section v-show="activeTab === 'sync'" class="pane">
           <header class="pane__head">
             <h3>GitHub 同步</h3>
-            <p>连接、分组与收藏脚本同步到私有 Gist；查询历史与偏好不上传。</p>
+            <p>连接、分组与收藏脚本同步到私有 Gist；查询历史与偏好不上传。打开软件时向服务端检查一次，本地数据改动后自动同步，也可随时「立即同步」。</p>
           </header>
 
           <div class="card">
@@ -476,7 +491,14 @@ function save() {
                   · 最近成功 {{ syncStatus.last_success_at.replace("T", " ").slice(0, 19) }}
                 </span>
               </div>
-              <p v-if="syncStatus.last_error" class="sync-error">最近错误：{{ syncStatus.last_error }}</p>
+              <div v-if="rateLimited" class="sync-limit">
+                <Icon name="clock" :size="13" />
+                <span class="grow">
+                  GitHub API 已触发限流，将在 {{ rateLimitText }} 自动恢复；恢复前不再发起请求，
+                  也可在 GitHub 设置中查看配额，或稍后手动同步。
+                </span>
+              </div>
+              <p v-if="syncStatus.last_error && !rateLimited" class="sync-error">最近错误：{{ syncStatus.last_error }}</p>
               <div class="field">
                 <label class="field-label">Gist ID<span class="tip" tabindex="0" data-tip="留空由系统自动发现；换设备或切换 Gist 时手动指定。">?</span></label>
                 <div class="input-row">
@@ -485,8 +507,13 @@ function save() {
                 </div>
               </div>
               <div class="sync-actions">
-                <button class="btn btn-sm" :disabled="syncBusy" @click="syncNow">
-                  <Icon name="refresh" :size="13" /> 立即同步
+                <button
+                  class="btn btn-sm"
+                  :disabled="syncBusy || rateLimited"
+                  :title="rateLimited ? `GitHub API 限流中，${rateLimitText} 后自动恢复` : ''"
+                  @click="syncNow"
+                >
+                  <Icon name="refresh" :size="13" /> {{ rateLimited ? "限流中" : "立即同步" }}
                 </button>
                 <button class="btn btn-sm" @click="logout">退出登录</button>
               </div>
@@ -701,6 +728,15 @@ section { min-width: 0; }
 .sync-label { display: inline-flex; align-items: center; min-width: 72px; flex-shrink: 0; white-space: nowrap; color: var(--text-dim); }
 .sync-label .tip { margin-left: 4px; }
 .sync-error { padding: 5px 0; color: var(--danger); font-size: var(--fs-xxs); word-break: break-all; }
+/* 限流提示用警示色而非错误色：这是外部服务的临时状态，不需要用户处理。 */
+.sync-limit {
+  display: flex; align-items: flex-start; gap: 6px;
+  padding: 7px 9px; margin: 4px 0 2px;
+  border: 1px solid rgba(245, 181, 68, .4); border-radius: var(--radius-sm);
+  background: var(--warn-soft); color: var(--warn);
+  font-size: var(--fs-xxs); line-height: 1.6;
+}
+.sync-limit .grow { flex: 1; min-width: 0; }
 .sync-actions { display: flex; gap: 8px; padding-top: 8px; }
 .login-box {
   margin-top: 10px; padding: 10px 12px; border: 1px dashed var(--accent);

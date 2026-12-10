@@ -64,6 +64,18 @@ type QueryExecutor interface {
 	Explain(ctx context.Context, q Query) (ResultSet, error)
 }
 
+// TxStatementRunner 是可选端口：把多条无结果集语句放在同一个事务里顺序执行。
+// SQL 脚本导入用它实现「整篇脚本一个事务」：任一条语句失败即整体回滚，
+// 不会留下「前半段已提交、后半段失败」的中间状态。
+// 不支持事务的模块不实现该端口，通用层退化为逐条自动提交。
+type TxStatementRunner interface {
+	// ExecInTransaction 在事务内按顺序执行 statements 并返回实际执行的语句。
+	// onBefore 在每条语句执行前调用（index 从 1 开始），可为 nil，用于向 UI 上报进度；
+	// database 用于把事务绑定在指定库的同一条连接上执行。
+	ExecInTransaction(ctx context.Context, statements []string, database string,
+		onBefore func(index int, statement string)) (TxExecResult, error)
+}
+
 // RowCounter 是可选端口：返回表数据浏览在当前过滤条件下的总行数。
 // 计数结果不应受 Query 的 Offset / MaxRows 影响；不支持的模块无需实现。
 type RowCounter interface {

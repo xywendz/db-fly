@@ -564,6 +564,14 @@ type ExecResult struct {
 	Message      string `json:"message,omitempty"`
 }
 
+// TxExecResult 汇总一次「事务内批量执行」的结果：
+// Statements 为已执行（提交成功）的语句，Applied 为语句条数，RowsAffected 为累计影响行数。
+type TxExecResult struct {
+	Statements   []string `json:"statements,omitempty"`
+	Applied      int      `json:"applied"`
+	RowsAffected int64    `json:"rows_affected"`
+}
+
 // EditKind 是结果集数据编辑的动作。
 type EditKind string
 

@@ -114,6 +114,27 @@ func (r QueryRunner) Exec(ctx context.Context, statement, database string) (doma
 	}, nil
 }
 
+// ExecInTransaction 实现 domain.TxStatementRunner：在同一事务内顺序执行多条语句，
+// 供 SQL 脚本导入实现「整篇脚本一个事务」。
+func (r QueryRunner) ExecInTransaction(ctx context.Context, statements []string, database string,
+	onBefore func(index int, statement string)) (domain.TxExecResult, error) {
+	db, err := r.dbFor(ctx, database)
+	if err != nil {
+		return domain.TxExecResult{}, err
+	}
+	if db == nil {
+		return domain.TxExecResult{}, domain.NewError(domain.CodeConnection, r.Op, "没有可用的数据库连接")
+	}
+	acquire := func(ctx context.Context) (*sql.Conn, error) {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return nil, r.mapErr(err)
+		}
+		return conn, nil
+	}
+	return ExecInTransaction(ctx, acquire, statements, onBefore, r.mapErr)
+}
+
 // Explain 返回执行计划结果集。
 func (r QueryRunner) Explain(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
 	if strings.TrimSpace(q.Text) == "" {

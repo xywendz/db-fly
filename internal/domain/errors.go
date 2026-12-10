@@ -25,6 +25,8 @@ const (
 	CodeReadOnly        ErrorCode = "read_only"
 	CodePermission      ErrorCode = "permission"
 	CodeProviderMissing ErrorCode = "provider_missing"
+	// CodeRateLimited 表示上游服务（如 GitHub API）配额用尽，需要等待后重试。
+	CodeRateLimited ErrorCode = "rate_limited"
 )
 
 // Error 是携带错误码、操作名与原因链的领域错误。

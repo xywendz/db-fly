@@ -215,4 +215,5 @@ export const syncSetPassword = (password: string) => call<void>(raw.SyncSetPassw
 export const syncSetPasswordSync = (enabled: boolean) => call<void>(raw.SyncSetPasswordSync(enabled), false);
 /** 读取本机保存的同步口令明文，供设置页查看。 */
 export const syncPassword = () => call<string>(raw.SyncPassword(), false);
+/** 声明「本地同步数据已修改」；常规改动由后端在保存配置时自动触发，这里只供特殊场景补发。 */
 export const syncNotifyActive = () => call<void>(raw.SyncNotifyActive(), false);

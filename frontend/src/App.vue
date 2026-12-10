@@ -195,14 +195,11 @@ function onKey(e: KeyboardEvent) {
 const offShowAbout = onShowAbout(() => void showAbout());
 
 // 同步保持静默：状态事件只更新指示，远端数据真正落地时才刷新界面。
+// 触发时机由后端决定（启动时检查一次 + 本地同步数据改动时），前端不再因窗口聚焦发请求。
 const syncOffs: (() => void)[] = [];
-function onWindowFocus() {
-  void api.syncNotifyActive().catch(() => undefined);
-}
 
 onMounted(() => {
   window.addEventListener("keydown", onKey);
-  window.addEventListener("focus", onWindowFocus);
   syncOffs.push(onEvent<SyncEvent>("sync:state", (event) => { syncStatus.value = event; }));
   syncOffs.push(onEvent<SyncAppliedEvent>("sync:applied", () => {
     // 同步只影响连接配置与收藏；已持久化的库表元数据保持不变，避免无端消失。
@@ -213,7 +210,6 @@ onMounted(() => {
 });
 onUnmounted(() => {
   window.removeEventListener("keydown", onKey);
-  window.removeEventListener("focus", onWindowFocus);
   syncOffs.forEach((off) => off());
   offShowAbout();
   stopDrag();

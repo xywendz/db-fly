@@ -168,6 +168,52 @@ func (e *queryExecutor) Exec(ctx context.Context, statement, database string) (d
 	}, nil
 }
 
+// ExecInTransaction 实现 domain.TxStatementRunner：整篇 SQL 脚本在同一事务内执行。
+// T-SQL 的 GO 是客户端批分隔符（不是语句），因此单条语句内部仍按批拆分后在同一事务里逐批执行。
+func (e *queryExecutor) ExecInTransaction(ctx context.Context, statements []string, database string,
+	onBefore func(index int, statement string)) (domain.TxExecResult, error) {
+	if len(statements) == 0 {
+		return domain.TxExecResult{}, domain.NewError(domain.CodeValidation, "sqlserver.exec", "语句不能为空")
+	}
+	conn, err := e.acquire(ctx, database)
+	if err != nil {
+		return domain.TxExecResult{}, err
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.TxExecResult{}, mapQueryError(err)
+	}
+	// 提交成功后 Rollback 返回 ErrTxDone，可安全忽略。
+	defer func() { _ = tx.Rollback() }()
+
+	result := domain.TxExecResult{}
+	for i, statement := range statements {
+		stmt := strings.TrimSpace(statement)
+		if stmt == "" {
+			continue
+		}
+		if onBefore != nil {
+			onBefore(i+1, stmt)
+		}
+		for _, batch := range splitBatches(stmt) {
+			r, err := tx.ExecContext(ctx, batch)
+			if err != nil {
+				return result, mapQueryError(err)
+			}
+			n, _ := r.RowsAffected()
+			result.RowsAffected += n
+		}
+		result.Statements = append(result.Statements, stmt)
+		result.Applied++
+	}
+	if err := tx.Commit(); err != nil {
+		return result, mapQueryError(err)
+	}
+	return result, nil
+}
+
 // Explain 使用 SET SHOWPLAN_ALL 返回文本执行计划，不实际执行查询。
 func (e *queryExecutor) Explain(ctx context.Context, q domain.Query) (domain.ResultSet, error) {
 	if q.Language != "" && q.Language != domain.LangSQL {

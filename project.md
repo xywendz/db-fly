@@ -88,6 +88,7 @@ db-fly 是一个**模块化、多数据库、跨平台**的数据库客户端：
 - 关系型表数据页支持**原单元格内联编辑**：`editableCell` 模板接管单元格单击，在网格内直接展开输入框（回车或切换单元格即暂存）；底部记录操作条提供 `+ 新增记录 / − 删除记录 / ✕ 取消编辑 / 提交 / 回退`，新增记录以空白虚拟行追加在网格末尾并同样逐格内联填写。提交时把「单元格修改 + 删除标记 + 新增行」合并为一次 `EditRequest`（先预览参数化语句再确认回写），回退丢弃全部未提交改动。
 - 回写由各模块生成参数化 SQL（MySQL `?`、SQL Server `@pN`）或 Mongo 文档命令；支持可选事务。
 - 文件导入：SQL 脚本、CSV、TSV、Excel（`.xlsx`/`.xlsm`）、JSON 数组、NDJSON；结构化文件统一转成 `EditInsert` 结构化变更，支持 `--dry-run`、分批、事务。
+- **导入事务**：勾选事务后，SQL 脚本经可选端口 `domain.TxStatementRunner` 在**同一个事务**内顺序执行整篇脚本，结构化文件则把所有行合并为一次 `EditRequest`（`Transaction=true`），任一条语句/批次失败即整体回滚；模块未声明 `CapTransactions` 时退化为逐条（逐批）自动提交。MySQL 的 DDL 会隐式提交，界面已提示该限制。
 
 **辅助能力**
 - 查询历史（默认保留最近 **500** 条，可重放）、收藏（名称唯一、跨 GUI/CLI 共享、可直接执行）。
@@ -263,6 +264,7 @@ db-fly/
 | `DataEditor` | 结果集数据回写 | `Preview`、`Apply` |
 | `TableMaintenance`（可选） | 清空表数据脚本 | `TableActionScript`；不支持的模块返回 `nil` |
 | `StatementRenderer`（可选） | 把 `Query` 渲染成实际执行的方言语句/命令文本，仅用于历史与审计 | `RenderStatement`；`sqlkit.QueryRunner` 已提供通用实现 |
+| `TxStatementRunner`（可选） | 在同一事务内顺序执行多条无结果集语句 | `ExecInTransaction(statements, database, onBefore)`；`sqlkit.ExecInTransaction` 提供通用实现，MySQL / SQL Server 各自注入独占连接与批拆分 |
 
 核心实体（`entity.go`）：`ConnectionConfig`、`Script`（含 `Database` 用于按库分池）、`Query`（含 `Filter` / `Sort` / `Conditions` / `OrderTerms` / `Offset`）、`FilterCondition` / `SortTerm`、`ResultPage`、`QueryOutcome`、`EditRequest` / `RowEdit` / `EditResult`、`TableSchema` / `ColumnSpec` / `SchemaChange`、`TableAction` 等。
 
@@ -300,6 +302,7 @@ db-fly/
 - 表数据页（参考 Navicat / DBeaver）：顶部操作条含常驻的「过滤 & 排序」折叠开关 → 可折叠条件卡片（过滤多行字段条件 + AND/OR、排序多行字段 + 升序/降序、实时条件预览）→ 列头带类型的数据网格（支持内联编辑与新增虚拟行）→ 底部记录操作条、分页条（`|< ◀ 第 N 页 ▶`）、等价 `SELECT ... LIMIT offset,size` 条件描述与 `Record x of N` 计数。折叠开关位于主工具条而非卡片内部，收起后仍可再次展开。文档型 / 键值型仍使用各自的条件输入，不显示结构化构建器与内联编辑。
 - **导出向导**（独立页签，来自主工具栏「导出向导」或对象/库右键「导出数据（向导）」「导出数据库（向导）」）：按步骤顺序执行 ① 选连接/数据库 → ② 选对象（整库或单表）→ ③ 选格式（SQL / CSV）→ ④ 选存储路径（单表保存为文件，整库保存为目录并按表分文件）→ ⑤ 执行导出。SQL 格式调用 `internal/platform/export.SQL` 生成 `INSERT` 语句，标识符引用按数据库类型（PostgreSQL 双引号 / SQL Server 方括号 / 其他反引号）区分，字符串按标准 SQL 转义；CSV 格式调用 `internal/platform/export.CSV`。
 - **导入文件**（主工具栏「导入文件」）：打开 Windows 文件选择框选取 SQL 文件，先做 `core.ImportFile(DryRun=true)` 预览语句条数，确认后 `DryRun=false` 真正执行；SQL 文件自带库/表信息，不要求先选中具体表。
+- **导入执行历史**：执行阶段以「执行历史」面板逐条滚动显示实际执行的 SQL——历史语句在最上面、最新一条追加在末尾，面板内滚动条自动停在最下面；每条带序号与状态（执行中 / 成功 / 失败 + 失败原因），失败时面板标记「已回滚」并高亮出错语句。数据源是 `import:progress` 事件（`app.ImportProgress` 的 `index/total/applied/sql/truncated/error`），单条 SQL 摘要上限 1000 字符，完整语句仍保留在导入历史中。
 
 ### 2.7 错误处理与审计
 
@@ -644,6 +647,7 @@ dbctl edit preview --conn dev --file edits.json
 dbctl edit apply --conn dev --file edits.json --yes
 dbctl import --conn dev --file rows.csv --database db --table t --dry-run
 dbctl import --conn dev --file rows.xlsx --database db --table t --sheet Sheet1 --yes
+dbctl import --conn dev --file script.sql --transaction --yes   # 整篇脚本一个事务，失败整体回滚
 
 # 历史与收藏
 dbctl history list --limit 30

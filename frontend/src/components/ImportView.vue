@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useWorkspace, type Tab } from "@/stores/workspace";
 import * as api from "@/api/client";
 import type { ImportOutcomeDTO, ImportProgressEvent } from "@/types/domain";
@@ -48,12 +48,80 @@ const error = ref("");
 const importProgress = ref<ImportProgressEvent | null>(null);
 let unsubscribeProgress: (() => void) | null = null;
 
+// 执行历史：按语句顺序累积，最新一条追加在末尾，滚动条始终停在最下面。
+interface SqlLogEntry {
+  index: number;
+  sql: string;
+  truncated: boolean;
+  status: "running" | "ok" | "error";
+  error?: string;
+}
+const sqlLog = ref<SqlLogEntry[]>([]);
+const logTotal = ref(0);
+const logFailed = ref(false);
+const logEl = ref<HTMLElement | null>(null);
+
+function scrollLogToBottom() {
+  nextTick(() => {
+    const el = logEl.value;
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+}
+
+// 把「正在执行」的条目收尾：成功则全部标记为 ok，失败则把当前条目标记为 error。
+function settleLog(status: "ok" | "error", message?: string) {
+  for (const entry of sqlLog.value) {
+    if (entry.status !== "running") continue;
+    entry.status = status;
+    if (status === "error") entry.error = message;
+  }
+}
+
+function applyProgress(p: ImportProgressEvent) {
+  if (p.total) logTotal.value = p.total;
+  if (p.stage === "executing") {
+    // 上一条已执行完（事务内尚未提交），紧接着追加当前这一条。
+    const prev = sqlLog.value[sqlLog.value.length - 1];
+    if (prev && prev.status === "running") prev.status = "ok";
+    sqlLog.value.push({
+      index: p.index,
+      sql: p.sql ?? "",
+      truncated: !!p.truncated,
+      status: "running",
+    });
+    scrollLogToBottom();
+    return;
+  }
+  if (p.stage === "failed") {
+    const last = sqlLog.value[sqlLog.value.length - 1];
+    if (last && last.index === p.index) {
+      last.status = "error";
+      last.error = p.error;
+    } else {
+      sqlLog.value.push({
+        index: p.index,
+        sql: p.sql ?? "",
+        truncated: !!p.truncated,
+        status: "error",
+        error: p.error,
+      });
+    }
+    logFailed.value = true;
+    scrollLogToBottom();
+    return;
+  }
+  if (p.stage === "succeeded") {
+    settleLog("ok");
+    scrollLogToBottom();
+  }
+}
+
 const progressLabel = computed(() => {
   const p = importProgress.value;
   if (!p) return "正在执行导入sql语句，请勿重复操作…";
   if (p.stage === "started") return `正在准备导入 · 共 ${p.total} 条语句`;
   if (p.stage === "executing") {
-    return `正在执行第 ${p.index} / ${p.total} 条 · 已成功 ${p.applied} 条`;
+    return `正在执行第 ${p.index} / ${p.total} 条 · 已完成 ${p.applied} 条`;
   }
   if (p.stage === "succeeded") return `导入完成 · 共 ${p.total} 条语句`;
   return `导入失败于第 ${p.index} / ${p.total} 条`;
@@ -70,6 +138,8 @@ const tables = computed(() =>
   dbName.value ? store.objectsCache[store.cacheKey(connName.value, dbName.value)] || [] : [],
 );
 const needHeader = computed(() => format.value === "csv" || format.value === "tsv" || format.value === "xlsx");
+// 关系型模块都声明了事务能力；文档/键值型没有事务，界面不宣称「单事务」。
+const txMode = computed(() => transaction.value && isRelational.value);
 const formatLabel = computed(() => FORMATS.find((f) => f.value === format.value)?.label ?? format.value);
 
 // GUI 模式走 Wails 原生文件对话框；Web 模式走浏览器选文件 + /api/upload 上传。
@@ -121,11 +191,15 @@ async function run(dry: boolean) {
   const jobID = api.newImportJobID();
   busy.value = true;
   result.value = null;
+  sqlLog.value = [];
+  logTotal.value = 0;
+  logFailed.value = false;
   step.value = 4;
   if (!dry) {
     unsubscribeProgress = api.onImportProgress((p) => {
       if (p.job_id !== jobID) return;
       importProgress.value = p;
+      applyProgress(p);
     });
   }
   try {
@@ -141,15 +215,18 @@ async function run(dry: boolean) {
       dry_run: dry,
       job_id: jobID,
     });
+    settleLog("ok");
     store.setStatus(dry ? "导入预览完成" : `导入完成 · ${result.value.applied} 行`, "ok");
   } catch (e: any) {
     error.value = e?.message ?? String(e);
+    settleLog("error", error.value);
     store.setStatus(`导入失败：${error.value}`, "error");
   } finally {
     unsubscribeProgress?.();
     unsubscribeProgress = null;
     importProgress.value = null;
     busy.value = false;
+    scrollLogToBottom();
   }
 }
 
@@ -159,6 +236,9 @@ function restart() {
   path.value = "";
   pickedName.value = "";
   dryRun.value = true;
+  sqlLog.value = [];
+  logTotal.value = 0;
+  logFailed.value = false;
   step.value = 1;
 }
 </script>
@@ -277,11 +357,16 @@ function restart() {
             </div>
             <div class="field">
               <label class="field-label">每批行数</label>
-              <input v-model.number="batchSize" type="number" min="1" max="10000" />
+              <input v-model.number="batchSize" type="number" min="1" max="10000" :disabled="txMode && format !== 'sql'" />
+              <span v-if="txMode && format !== 'sql'" class="field-hint">单事务模式下整份文件一次性提交，本设置不生效</span>
             </div>
             <div class="col span-2" style="gap: 8px">
               <label v-if="needHeader" class="check-line"><input type="checkbox" v-model="hasHeader" /> 首行为表头（列名）</label>
-              <label v-if="!isES" class="check-line"><input type="checkbox" v-model="transaction" /> 使用事务（任一批失败则整体回滚）</label>
+              <label v-if="!isES" class="check-line"><input type="checkbox" v-model="transaction" /> 使用事务（整个导入在一个事务内完成，任一语句失败则整体回滚）</label>
+              <span v-if="!isES && transaction && format === 'sql'" class="field-hint">
+                整篇脚本在同一个事务中顺序执行，任一条失败即回滚，不会留下半截数据。
+                MySQL 的 DDL（<code>CREATE</code> / <code>ALTER</code> / <code>DROP</code> / <code>TRUNCATE</code>）会隐式提交，无法随事务回滚。
+              </span>
               <span v-if="isES" class="field-hint">
                 Elasticsearch 没有跨文档事务：每批一次 <code>_bulk</code>，逐条动作各自原子；失败时会在结果中列出具体错误。
               </span>
@@ -291,43 +376,84 @@ function restart() {
       </template>
 
       <template v-else>
-        <div v-if="busy" class="col" style="gap: 8px; width: 100%">
-          <div class="empty"><span class="spinner" style="width: 22px; height: 22px"></span><p>{{ progressLabel }}</p></div>
-          <pre v-if="importProgress?.sql" class="code import-progress-sql">{{ importProgress.sql }}</pre>
-          <span v-if="importProgress?.truncated" class="faint" style="font-size: 10px">SQL 摘要已截断，完整语句可在导入历史中查看</span>
+        <!-- 执行历史：历史语句显示在最上面，逐条向下追加，滚动条始终停在最新一条 -->
+        <div v-if="sqlLog.length" class="card log-card">
+          <div class="card-head">
+            <Icon name="history" :size="14" />
+            <h4>执行历史</h4>
+            <span class="grow"></span>
+            <span v-if="txMode && !logFailed" class="badge">单事务</span>
+            <span
+              class="badge"
+              :class="logFailed ? 'badge-danger' : busy ? 'badge-info' : 'badge-ok'"
+            >
+              {{ logFailed
+                ? (txMode ? `已回滚 · ${sqlLog.length} 条` : `已中止 · ${sqlLog.length} 条`)
+                : busy ? `执行中 ${sqlLog.length} / ${logTotal}` : `共 ${sqlLog.length} 条` }}
+            </span>
+          </div>
+          <div v-if="busy" class="log-status">
+            <span class="spinner" style="width: 12px; height: 12px"></span>
+            <span class="faint">{{ progressLabel }}</span>
+          </div>
+          <div ref="logEl" class="sql-log scroll">
+            <div
+              v-for="entry in sqlLog"
+              :key="entry.index"
+              class="sql-log-row"
+              :class="entry.status"
+            >
+              <span class="sql-log-no">{{ entry.index }}</span>
+              <div class="sql-log-body">
+                <pre class="sql-log-sql">{{ entry.sql }}</pre>
+                <span v-if="entry.truncated" class="sql-log-note">SQL 摘要已截断，完整语句可在导入历史中查看</span>
+                <span v-if="entry.error" class="sql-log-note error">{{ entry.error }}</span>
+              </div>
+              <span class="sql-log-flag">
+                <span v-if="entry.status === 'running'" class="spinner" style="width: 11px; height: 11px"></span>
+                <Icon v-else-if="entry.status === 'error'" name="alert" :size="12" />
+                <Icon v-else name="check" :size="12" />
+              </span>
+            </div>
+          </div>
         </div>
-        <template v-else>
+
+        <div v-if="busy && !sqlLog.length" class="empty log-empty">
+          <span class="spinner" style="width: 22px; height: 22px"></span>
+          <p>{{ progressLabel }}</p>
+        </div>
+
+        <template v-if="!busy">
           <EmptyState
             v-if="!result"
             :compact="true"
             :icon="error ? 'alert' : 'upload'"
             :title="error ? '导入未完成' : '准备就绪'"
             :description="error
-              ? '导入过程中出现错误，请查看下方提示，修正后从第 3 步重新导入。'
+              ? '导入过程中出现错误，请查看上方执行历史与下方提示，修正后从第 3 步重新导入。'
               : '点击「预览」核对将要写入的内容，确认无误后点「导入数据」真实写入。'"
           />
-          <div v-else class="card">
-            <div class="card-head"><Icon name="check" :size="14" /><h4>{{ dryRun ? "预览结果" : "导入结果" }}</h4></div>
-            <div class="card-body col" style="gap: 10px">
-              <div v-if="!dryRun && result.applied > 0" class="alert alert-ok">
-                <Icon name="check" :size="14" />
-                <span class="grow">导入已完成，成功写入 {{ result.applied }} 行数据。</span>
+          <!-- 导入结果只保留语句条数，其余信息在「执行历史」里逐条可查 -->
+          <div v-else class="card result-card">
+            <div class="card-head">
+              <Icon :name="dryRun ? 'eye' : 'check'" :size="14" />
+              <h4>{{ dryRun ? "预览结果" : "导入结果" }}</h4>
+              <span class="grow"></span>
+              <span v-if="dryRun" class="badge badge-info">未写入</span>
+            </div>
+            <div class="card-body col" style="gap: 8px">
+              <div class="result-count">
+                <template v-if="dryRun">
+                  共 <strong>{{ result.statements }}</strong> 条语句待执行
+                </template>
+                <template v-else-if="result.applied > 0">
+                  已导入 <strong class="ok">{{ result.applied }}</strong> 条语句
+                </template>
+                <template v-else>
+                  本次未写入任何语句
+                </template>
               </div>
-              <div v-else-if="dryRun" class="alert alert-info">
-                <Icon name="eye" :size="14" />
-                <span class="grow">预览已生成，尚未写入数据库。确认无误后请返回第 3 步点击「导入数据」完成写入。</span>
-              </div>
-              <div v-else class="alert alert-warn">
-                <Icon name="alert" :size="14" />
-                <span class="grow">本次未写入任何数据，请检查下方明细或错误提示。</span>
-              </div>
-              <div class="row wrap" style="gap: 6px">
-                <span class="badge badge-info">格式 {{ result.format }}</span>
-                <span class="badge">解析 {{ result.rows }} 行</span>
-                <span class="badge">生成 {{ result.statements }} 条语句</span>
-                <span class="badge" :class="result.applied ? 'badge-ok' : ''">已应用 {{ result.applied }}</span>
-              </div>
-              <pre v-if="result.preview?.length" class="code result-preview">{{ result.preview.join("\n") }}</pre>
+              <pre v-if="dryRun && result.preview?.length" class="code result-preview">{{ result.preview.join("\n") }}</pre>
             </div>
           </div>
         </template>
@@ -373,12 +499,34 @@ function restart() {
 .step.active .step-no { background: var(--accent); color: #fff; }
 .page-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px; background: var(--bg); }
 .page-body > .card { flex-shrink: 0; }
+/* 执行历史铺满导入窗口的剩余高度，只有列表本身滚动 */
+.page-body > .log-card { flex: 1 1 auto; min-height: 190px; overflow: hidden; }
+.page-body > .log-empty { flex: 1 1 auto; min-height: 190px; }
+.log-empty { height: auto; }
 .file-picker { display: flex; align-items: center; gap: 12px; width: 100%; padding: 16px; border: 1px dashed var(--border-strong); border-radius: var(--radius); background: var(--surface-2); cursor: pointer; font: inherit; color: inherit; text-align: left; }
 .file-picker:hover { border-color: var(--accent); }
 .file-picker:hover { border-color: var(--accent); }
 .hidden-file { display: none; }
+.result-card { flex-shrink: 0; }
+.result-count { font-size: 12px; color: var(--text-dim); }
+.result-count strong { font-family: var(--mono); font-size: 17px; font-weight: 700; color: var(--text); margin: 0 2px; }
+.result-count strong.ok { color: var(--ok); }
 .result-preview { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 9px; font-size: 11px; line-height: 1.6; max-height: 220px; overflow: auto; }
-.import-progress-sql { width: 100%; max-height: 120px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 9px; font-size: 11px; line-height: 1.6; text-align: left; white-space: pre-wrap; word-break: break-word; }
+/* 执行历史：卡片撑满剩余高度，列表内部滚动，追加时自动滚到最下面 */
+.log-card { display: flex; flex-direction: column; }
+.log-status { display: flex; align-items: center; gap: 6px; padding: 0 12px 6px; font-size: 11px; }
+.sql-log { flex: 1 1 auto; min-height: 0; overflow: auto; border-top: 1px solid var(--border); padding: 6px 0; }
+.sql-log-row { display: flex; align-items: flex-start; gap: 8px; padding: 4px 12px; border-left: 2px solid transparent; }
+.sql-log-row.running { border-left-color: var(--accent); background: var(--accent-soft); }
+.sql-log-row.error { border-left-color: var(--danger); background: var(--danger-soft); }
+.sql-log-no { flex-shrink: 0; min-width: 24px; padding-top: 1px; text-align: right; font-family: var(--mono); font-size: 10px; color: var(--text-faint); }
+.sql-log-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sql-log-sql { margin: 0; font-family: var(--mono); font-size: 11px; line-height: 1.55; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.sql-log-note { font-size: 10px; color: var(--text-faint); }
+.sql-log-note.error { color: var(--danger); }
+.sql-log-flag { flex-shrink: 0; display: inline-flex; align-items: center; padding-top: 2px; color: var(--text-faint); }
+.sql-log-row.ok .sql-log-flag { color: var(--ok); }
+.sql-log-row.error .sql-log-flag { color: var(--danger); }
 .req { color: var(--danger); margin-left: 2px; }
 .alert code { font-family: var(--mono); font-size: 10px; background: var(--surface-3); padding: 1px 4px; border-radius: 3px; }
 </style>

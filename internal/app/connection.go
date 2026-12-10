@@ -100,7 +100,7 @@ func (a *App) SaveConnection(c domain.ConnectionConfig, password string, replace
 	if c.Group != "" {
 		config.AddConnectionGroup(cfg, c.Group)
 	}
-	if err := a.Config.Save(cfg); err != nil {
+	if err := a.saveConfig(cfg); err != nil {
 		return domain.ConnectionConfig{}, err
 	}
 	a.DropSession(c.ID)
@@ -124,7 +124,7 @@ func (a *App) RemoveConnection(nameOrID string) error {
 		return domain.NewError(domain.CodeNotFound, "connection", "连接 %q 不存在", nameOrID)
 	}
 	config.AddSyncTombstone(cfg, domain.SyncTombConnection, c.ID, time.Now())
-	if err := a.Config.Save(cfg); err != nil {
+	if err := a.saveConfig(cfg); err != nil {
 		return err
 	}
 	a.DropSession(c.ID)

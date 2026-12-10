@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestClientIDResolution(t *testing.T) {
@@ -131,7 +133,8 @@ func TestGistDiscoverGetCreateUpdate(t *testing.T) {
 	const content = `{"schema":1}`
 	currentContent := content
 	currentETag := `"v7"`
-	var conditional string
+	var unsafeConditional string
+	var probes []string
 	var created map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -139,21 +142,30 @@ func TestGistDiscoverGetCreateUpdate(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		// GitHub rejects conditional headers on unsafe methods unless the
-		// endpoint explicitly supports them. No request from this client
-		// should carry one.
+		// GitHub rejects conditional headers on unsafe methods. GET may use them
+		// (that is how conditional polling stays free), but PATCH/POST must not.
 		for _, header := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range"} {
-			if value := r.Header.Get(header); value != "" {
-				conditional = header + "=" + value
+			value := r.Header.Get(header)
+			if value == "" {
+				continue
+			}
+			if r.Method != http.MethodGet {
+				unsafeConditional = header + "=" + value
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = io.WriteString(w, `{"message":"Conditional request headers are not allowed in unsafe requests"}`)
 				return
 			}
+			probes = append(probes, header+"="+value)
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/":
 			_, _ = io.WriteString(w, `[{"id":"g1","description":"other"},{"id":"g2","description":"`+gistMarker+` (managed)"}]`)
 		case r.Method == http.MethodGet && r.URL.Path == "/g2":
+			if match := r.Header.Get("If-None-Match"); match != "" && match == currentETag {
+				w.Header().Set("ETag", currentETag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
 			w.Header().Set("ETag", currentETag)
 			doc := map[string]any{"id": "g2", "files": map[string]any{SyncFileName: map[string]string{"content": currentContent}}}
 			_ = json.NewEncoder(w).Encode(doc)
@@ -198,8 +210,11 @@ func TestGistDiscoverGetCreateUpdate(t *testing.T) {
 	if err != nil || updated.ETag != `"v8"` {
 		t.Fatalf("更新 Gist 失败: %+v %v", updated, err)
 	}
-	if conditional != "" {
-		t.Fatalf("请求不应携带条件头: %s", conditional)
+	if unsafeConditional != "" {
+		t.Fatalf("不安全方法不应携带条件头: %s", unsafeConditional)
+	}
+	if len(probes) == 0 || probes[len(probes)-1] != `If-None-Match="v7"` {
+		t.Fatalf("写入前的版本校验应使用条件请求: %v", probes)
 	}
 
 	g3, err := client.Create(context.Background(), "tok", content)
@@ -208,6 +223,131 @@ func TestGistDiscoverGetCreateUpdate(t *testing.T) {
 	}
 	if created["public"] != false {
 		t.Fatalf("Gist 必须是私有的: %+v", created)
+	}
+}
+
+func TestGistConditionalGet(t *testing.T) {
+	requests := 0
+	allowConditional := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		etag := r.Header.Get("If-None-Match")
+		if etag != "" && !allowConditional {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"message":"Conditional request headers are not allowed in unsafe requests"}`)
+			return
+		}
+		if etag == `"v1"` {
+			w.Header().Set("ETag", `"v1"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v2"`)
+		_, _ = io.WriteString(w, `{"id":"g1","files":{"`+SyncFileName+`":{"content":"payload"}}}`)
+	}))
+	defer srv.Close()
+	client := &GistClient{BaseURL: srv.URL}
+
+	same, err := client.GetIfChanged(context.Background(), "tok", "g1", `"v1"`)
+	if err != nil || !same.NotModified || same.Content != "" {
+		t.Fatalf("命中 ETag 应返回 304: %+v %v", same, err)
+	}
+	changed, err := client.GetIfChanged(context.Background(), "tok", "g1", `"v0"`)
+	if err != nil || changed.NotModified || changed.Content != "payload" || changed.ETag != `"v2"` {
+		t.Fatalf("ETag 变化应返回正文: %+v %v", changed, err)
+	}
+
+	// 兼容端点拒绝条件头时去掉重放一次，不能把 400 当业务错误。
+	allowConditional = false
+	fallback, err := client.GetIfChanged(context.Background(), "tok", "g1", `"v1"`)
+	if err != nil || fallback.Content != "payload" {
+		t.Fatalf("条件头被拒应回退为普通读取: %+v %v", fallback, err)
+	}
+	if requests < 4 {
+		t.Fatalf("条件请求次数异常: %d", requests)
+	}
+}
+
+func TestGistRateLimitErrors(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name       string
+		status     int
+		headers    map[string]string
+		body       string
+		wantLimit  bool
+		secondary  bool
+		minResetIn time.Duration
+	}{
+		{
+			name:   "主限流配额用尽",
+			status: http.StatusForbidden,
+			headers: map[string]string{
+				"X-RateLimit-Limit":     "5000",
+				"X-RateLimit-Remaining": "0",
+				"X-RateLimit-Reset":     strconv.FormatInt(now.Add(37*time.Minute).Unix(), 10),
+			},
+			body:       `{"message":"API rate limit exceeded for user ID 1."}`,
+			wantLimit:  true,
+			minResetIn: 30 * time.Minute,
+		},
+		{
+			name:      "次限流带 Retry-After",
+			status:    http.StatusForbidden,
+			headers:   map[string]string{"Retry-After": "30"},
+			body:      `{"message":"You have exceeded a secondary rate limit."}`,
+			wantLimit: true, secondary: true,
+			minResetIn: 20 * time.Second,
+		},
+		{
+			name:      "普通 403 不是限流",
+			status:    http.StatusForbidden,
+			headers:   map[string]string{"X-RateLimit-Remaining": "4999"},
+			body:      `{"message":"Resource not accessible by integration"}`,
+			wantLimit: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for key, value := range tc.headers {
+					w.Header().Set(key, value)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			client := &GistClient{BaseURL: srv.URL}
+			_, err := client.Get(context.Background(), "tok", "g1")
+			if err == nil {
+				t.Fatal("应返回错误")
+			}
+			var limited *RateLimitError
+			if !tc.wantLimit {
+				if errors.As(err, &limited) {
+					t.Fatalf("普通 403 不应识别为限流: %v", err)
+				}
+				if !strings.Contains(err.Error(), "Resource not accessible") {
+					t.Fatalf("错误应带 GitHub message: %v", err)
+				}
+				return
+			}
+			if !errors.As(err, &limited) {
+				t.Fatalf("应识别为限流: %v", err)
+			}
+			if limited.Secondary != tc.secondary {
+				t.Fatalf("次限流标记错误: %+v", limited)
+			}
+			if time.Until(limited.RetryAt()) < tc.minResetIn {
+				t.Fatalf("恢复时间推算错误: %+v", limited)
+			}
+			if msg := limited.Error(); !strings.Contains(msg, "恢复") || strings.Contains(msg, "{") {
+				t.Fatalf("限流提示应可读且不含原始 JSON: %s", msg)
+			}
+		})
 	}
 }
 
