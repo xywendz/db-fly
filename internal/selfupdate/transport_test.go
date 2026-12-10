@@ -28,6 +28,20 @@ func TestParseReleaseDownloadURL(t *testing.T) {
 	}
 }
 
+func TestGitHubAssetTransportUsesIdentityInCacheKey(t *testing.T) {
+	cache := &resumeCache{dir: t.TempDir()}
+	transport := newGitHubAssetTransport(nil, "https://api.github.com", cache)
+	transport.SetAssetIdentity("v1", "asset.zip", 6, []byte{0xaa, 0xbb})
+
+	want := (resumeIdentity{Tag: "v1", Asset: "asset.zip", Size: 6, Digest: "aabb"}).key("https://api.github.com")
+	if got := transport.identity("v1", "asset.zip").key(transport.apiBase); got != want {
+		t.Fatalf("identity key = %q, want %q", got, want)
+	}
+	if got := transport.identity("v1", "unknown.zip").key(transport.apiBase); got == want {
+		t.Fatal("unknown asset must not reuse the cached identity")
+	}
+}
+
 func TestGitHubAssetTransportUsesAssetAPI(t *testing.T) {
 	var assetAccept string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

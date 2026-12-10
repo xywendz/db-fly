@@ -98,8 +98,12 @@ export async function checkForUpdates(): Promise<void> {
   return;
 }
 
-/** Web 模式没有系统托盘，不存在「关于」事件订阅。 */
+/** Web 模式没有系统托盘，不存在「关于 / 设置」事件订阅。 */
 export function onShowAbout(_handler: () => void): () => void {
+  return () => undefined;
+}
+
+export function onShowSettings(_handler: () => void): () => void {
   return () => undefined;
 }
 

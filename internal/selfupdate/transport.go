@@ -2,6 +2,7 @@ package selfupdate
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,13 +34,21 @@ type githubAssetTransport struct {
 	apiBase string
 	repo    string
 
-	mu     sync.Mutex
-	ids    map[string]int64
-	lookup *http.Client
-	cache  *resumeCache
+	mu         sync.Mutex
+	ids        map[string]int64
+	identities map[string]resumeIdentity
+	lookup     *http.Client
+	cache      *resumeCache
 }
 
-func newGitHubAssetTransport(base http.RoundTripper, apiBase string) *githubAssetTransport {
+// assetIdentitySetter is implemented by the transport so the provider can
+// publish the checked release's size and digest before the asset is fetched.
+// Those values become part of the resume cache key and metadata.
+type assetIdentitySetter interface {
+	SetAssetIdentity(tag, name string, size int64, digest []byte)
+}
+
+func newGitHubAssetTransport(base http.RoundTripper, apiBase string, caches ...*resumeCache) *githubAssetTransport {
 	if base == nil {
 		base = http.DefaultTransport
 	}
@@ -47,14 +56,43 @@ func newGitHubAssetTransport(base http.RoundTripper, apiBase string) *githubAsse
 	if apiBase == "" {
 		apiBase = githubAPIURL
 	}
-	return &githubAssetTransport{
-		base:    base,
-		apiBase: apiBase,
-		repo:    repository,
-		ids:     make(map[string]int64),
-		lookup:  &http.Client{Transport: base, Timeout: 15 * time.Second},
-		cache:   newResumeCache(),
+	cache := newResumeCache()
+	if len(caches) > 0 && caches[0] != nil {
+		cache = caches[0]
 	}
+	return &githubAssetTransport{
+		base:       base,
+		apiBase:    apiBase,
+		repo:       repository,
+		ids:        make(map[string]int64),
+		identities: make(map[string]resumeIdentity),
+		lookup:     &http.Client{Transport: base, Timeout: 15 * time.Second},
+		cache:      cache,
+	}
+}
+
+func (t *githubAssetTransport) SetAssetIdentity(tag, name string, size int64, digest []byte) {
+	if tag == "" || name == "" {
+		return
+	}
+	digestText := ""
+	if len(digest) > 0 {
+		digestText = hex.EncodeToString(digest)
+	}
+	t.mu.Lock()
+	t.identities[tag+"\x00"+name] = resumeIdentity{Tag: tag, Asset: name, Size: size, Digest: digestText}
+	t.mu.Unlock()
+}
+
+func (t *githubAssetTransport) identity(tag, name string) resumeIdentity {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if id, ok := t.identities[tag+"\x00"+name]; ok {
+		return id
+	}
+	// Sidecars such as checksums.txt have no release metadata; their cache
+	// key still carries tag and name with empty size/digest fields.
+	return resumeIdentity{Tag: tag, Asset: name}
 }
 
 type assetFetch func(*http.Request) (*http.Response, error)
@@ -65,9 +103,11 @@ func (t *githubAssetTransport) RoundTrip(req *http.Request) (*http.Response, err
 		return t.base.RoundTrip(req)
 	}
 
-	// Keep release assets resumable across retries and restarts. Checksum
-	// files pass through the same path; they are small and cheap to cache.
-	key := t.apiBase + "\x00" + tag + "\x00" + name
+	// Keep release assets resumable across retries and restarts. The key now
+	// carries tag, asset name, expected size and the artifact's SHA-256 so
+	// bytes from a re-published release are never stitched into this one.
+	id := t.identity(tag, name)
+	key := id.key(t.apiBase)
 	fetch := func(r *http.Request) (*http.Response, error) {
 		id, err := t.assetID(r.Context(), tag, name)
 		if err == nil {
@@ -93,20 +133,20 @@ func (t *githubAssetTransport) RoundTrip(req *http.Request) (*http.Response, err
 		log.Printf("selfupdate: 无法通过 API 定位 %s/%s，回退直连: %v", tag, name, err)
 		return t.direct(r)
 	}
-	return t.roundTripCached(req, key, fetch)
+	return t.roundTripCached(req, key, fetch, id)
 }
 
 // roundTripCached turns a plain GET into a Range request when a usable partial
 // download exists, then presents the cached prefix plus the new bytes as one
 // complete response. Any inconsistency restarts the download from zero.
-func (t *githubAssetTransport) roundTripCached(req *http.Request, key string, fetch assetFetch) (*http.Response, error) {
+func (t *githubAssetTransport) roundTripCached(req *http.Request, key string, fetch assetFetch, id resumeIdentity) (*http.Response, error) {
 	if req.Header.Get("Range") != "" {
 		return fetch(req)
 	}
 
 	offset, etag, lastModified, ok := t.cache.load(key)
 	if !ok || offset <= 0 {
-		return t.roundTripFresh(req, key, fetch)
+		return t.roundTripFresh(req, key, fetch, id)
 	}
 
 	resume := req.Clone(req.Context())
@@ -125,7 +165,7 @@ func (t *githubAssetTransport) roundTripCached(req *http.Request, key string, fe
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 		_ = resp.Body.Close()
 		t.cache.remove(key)
-		return t.roundTripFresh(req, key, fetch)
+		return t.roundTripFresh(req, key, fetch, id)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, nil
@@ -135,27 +175,27 @@ func (t *githubAssetTransport) roundTripCached(req *http.Request, key string, fe
 		// use the fresh 200 body instead of stitching mismatched bytes.
 		_ = resp.Body.Close()
 		t.cache.remove(key)
-		return t.roundTripFresh(req, key, fetch)
+		return t.roundTripFresh(req, key, fetch, id)
 	}
 
 	start, _, total, valid := parseContentRange(resp.Header.Get("Content-Range"))
 	if !valid || start != offset {
 		_ = resp.Body.Close()
 		t.cache.remove(key)
-		return t.roundTripFresh(req, key, fetch)
+		return t.roundTripFresh(req, key, fetch, id)
 	}
 	prefix, err := os.Open(t.cache.dataPath(key))
 	if err != nil {
 		_ = resp.Body.Close()
 		t.cache.remove(key)
-		return t.roundTripFresh(req, key, fetch)
+		return t.roundTripFresh(req, key, fetch, id)
 	}
 	appendFile, err := t.cache.continueAt(key)
 	if err != nil {
 		_ = prefix.Close()
 		_ = resp.Body.Close()
 		t.cache.remove(key)
-		return t.roundTripFresh(req, key, fetch)
+		return t.roundTripFresh(req, key, fetch, id)
 	}
 	if total <= 0 && resp.ContentLength > 0 {
 		total = offset + resp.ContentLength
@@ -163,7 +203,7 @@ func (t *githubAssetTransport) roundTripCached(req *http.Request, key string, fe
 	return t.cache.wrapResponse(resp, key, prefix, appendFile, total), nil
 }
 
-func (t *githubAssetTransport) roundTripFresh(req *http.Request, key string, fetch assetFetch) (*http.Response, error) {
+func (t *githubAssetTransport) roundTripFresh(req *http.Request, key string, fetch assetFetch, id resumeIdentity) (*http.Response, error) {
 	resp, err := fetch(req)
 	if err != nil {
 		return nil, err
@@ -171,7 +211,7 @@ func (t *githubAssetTransport) roundTripFresh(req *http.Request, key string, fet
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, nil
 	}
-	return t.cache.wrapFresh(resp, key), nil
+	return t.cache.wrapFresh(resp, key, id), nil
 }
 
 // direct 在 API 资产端点不可用时直连 github.com，并保留一个较长但有界的

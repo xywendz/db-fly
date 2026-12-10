@@ -61,12 +61,18 @@ func Init(u *updater.Updater, version string) error {
 	if u == nil {
 		return fmt.Errorf("selfupdate: updater is nil")
 	}
+	// Drop stale partial releases before anything can be downloaded. The
+	// transport shares this cache so it can publish the checked asset's size
+	// and digest into the cache key and metadata.
+	cache := newResumeCache()
+	cache.prune(resumeCacheTTL)
+	transport := newGitHubAssetTransport(http.DefaultTransport, githubAPIURL, cache)
 	provider, err := github.New(github.Config{
 		Repository:    repository,
 		ChecksumAsset: checksumAsset,
 		AssetMatcher:  matchAsset,
 		HTTPClient: &http.Client{
-			Transport: newGitHubAssetTransport(http.DefaultTransport, githubAPIURL),
+			Transport: transport,
 			Timeout:   httpTimeout,
 		},
 	})
@@ -76,7 +82,7 @@ func Init(u *updater.Updater, version string) error {
 	currentVersion = normalizeVersion(version)
 	return u.Init(updater.Config{
 		CurrentVersion:     currentVersion,
-		Providers:          []updater.Provider{newFastProvider(provider)},
+		Providers:          []updater.Provider{newFastProvider(provider, transport)},
 		HelperReadyTimeout: helperTimeout,
 		Window:             builtinWindow(),
 	})

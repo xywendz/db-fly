@@ -500,9 +500,9 @@ wails3 build
 
 Windows 安装包由 `build/windows/installer.nsi` 定义，`build/installer.ps1` 调用 NSIS 编译。它采用 per-machine 安装（默认 `C:\Program Files\db-fly`，`RequestExecutionLevel admin`），安装器给当前用户授予该目录的 Modify 权限，使 Wails 自动更新器无需每次启动提权即可替换 exe；快捷方式指向安装目录内的 exe，更新后保持有效。安装包命名为 `db-fly-setup-windows-amd64.exe`，刻意避开 `selfupdate.matchAsset` 的 `db-fly-gui*.zip/exe` 匹配规则，因此不会被当作更新包下载。卸载只清理安装目录与快捷方式，用户配置/凭证/历史（`~/.db-fly`）保留。
 
-GUI 主窗口的 `WindowClosing` hook 会取消关闭并调用 `window.Hide()`，因此点击标题栏关闭按钮只隐藏到系统托盘；托盘图标左键显示/隐藏窗口，右键菜单提供“显示窗口 / 隐藏窗口 / 检查更新 / 关于 db-fly / 退出 db-fly”。只有托盘菜单调用 `wailsApp.Quit()` 才会真正结束进程。
+GUI 主窗口的 `WindowClosing` hook 会取消关闭并调用 `window.Hide()`，因此点击标题栏关闭按钮只隐藏到系统托盘；托盘图标左键显示/隐藏窗口，右键菜单提供“显示窗口 / 隐藏窗口 / 检查更新 / 设置 / 关于 db-fly / 退出 db-fly”。只有托盘菜单调用 `wailsApp.Quit()` 才会真正结束进程。
 
-「检查更新」直接调用 `selfupdate.CheckNow`（与前端「关于 → 检查更新」同一流程），由 Wails 内置更新窗口展示结果；`selfupdate.Init` 失败时改用系统对话框说明原因（`-H windowsgui` 无控制台，日志不可见）。「关于」先 `window.Show().Focus()` 再发 `db-fly:about` 事件，由前端打开与工具栏入口同一个「关于 db-fly」弹窗（`runtime/gui.ts` 的 `onShowAbout`），避免两套关于内容各自漂移。
+「检查更新」直接调用 `selfupdate.CheckNow`（与前端「关于 → 检查更新」及设置页「更新」分组同一流程），由 Wails 内置更新窗口展示结果；`selfupdate.Init` 失败时改用系统对话框说明原因（`-H windowsgui` 无控制台，日志不可见）。托盘「设置」/「关于 db-fly」先 `window.Show().Focus()` 再分别发 `db-fly:settings` / `db-fly:about` 事件，由前端打开与工具栏入口同一个设置/关于弹窗（`runtime/gui.ts` 的 `onShowSettings` / `onShowAbout`）。关于弹窗与设置页「关于 / 更新」分组共用 `frontend/src/components/AboutContent.vue`，避免多套内容各自漂移。
 
 脚本显式设置 `CGO_ENABLED=0`、不需要 gcc，并在构建后用 `go version -m` 校验产物确实链入了 wails3 入口（而不是打印提示就退出的 stub）；不满足时删除产物并报错。
 

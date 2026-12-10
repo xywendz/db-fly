@@ -12,9 +12,10 @@ import {
 import * as api from "@/api/client";
 import { openExternal } from "@/runtime";
 import { useWorkspace } from "@/stores/workspace";
-import type { LoginSession, SyncStatus } from "@/types/domain";
+import type { AppInfo, LoginSession, SyncStatus } from "@/types/domain";
 import Modal from "./ui/Modal.vue";
 import Icon from "./ui/Icon.vue";
+import AboutContent from "./AboutContent.vue";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
@@ -23,16 +24,20 @@ const settings = useSettings();
 const ws = useWorkspace();
 const draft = ref<UISettings>({ ...settings.state });
 // 设置分组切换仅影响可见性，草稿与同步状态常驻组件，不会因切换而丢失。
-type SettingsTab = "appearance" | "sync" | "data";
+type SettingsTab = "appearance" | "sync" | "data" | "update" | "about";
 const TABS: { id: SettingsTab; label: string; icon: string }[] = [
   { id: "appearance", label: "外观", icon: "sliders" },
   { id: "sync", label: "GitHub 同步", icon: "refresh" },
   { id: "data", label: "数据与操作", icon: "database" },
+  { id: "update", label: "更新", icon: "download" },
+  { id: "about", label: "关于", icon: "info" },
 ];
 const TAB_FIELDS: Record<SettingsTab, (keyof UISettings)[]> = {
   appearance: ["theme", "fontSize", "fontFamily", "monoFamily", "codeFontSize", "density"],
   sync: [],
   data: ["pageSize", "confirmDangerous"],
+  update: [],
+  about: [],
 };
 const activeTab = ref<SettingsTab>("appearance");
 const contentEl = ref<HTMLElement | null>(null);
@@ -85,6 +90,19 @@ function updateTip(e: Event) {
 }
 function hideTip() {
   tip.value = null;
+}
+
+// ---- 关于 / 更新（与关于弹窗共用 AboutContent，避免两套内容漂移）----
+const appInfo = ref<AppInfo | null>(null);
+const infoError = ref("");
+async function refreshAppInfo() {
+  infoError.value = "";
+  appInfo.value = null;
+  try {
+    appInfo.value = await api.info();
+  } catch {
+    infoError.value = "无法获取运行时信息";
+  }
 }
 
 // ---- GitHub 同步 ----
@@ -325,6 +343,7 @@ watch(
       draft.value = { ...settings.state };
       syncPassword.value = "";
       showPassword.value = false;
+      void refreshAppInfo();
       void refreshSyncStatus();
     } else {
       applySettings(settings.state);
@@ -379,7 +398,7 @@ function save() {
   >
     <div class="settings" @mouseover="updateTip" @mouseout="updateTip" @focusin="updateTip" @focusout="hideTip">
       <nav class="settings__nav">
-        <div class="settings__nav-title">偏好设置</div>
+        <div class="settings__nav-title">设置分组</div>
         <button
           v-for="tab in TABS"
           :key="tab.id"
@@ -599,16 +618,38 @@ function save() {
             </div>
           </div>
         </section>
+
+        <section v-show="activeTab === 'update'" class="pane">
+          <header class="pane__head">
+            <h3>更新</h3>
+            <p>检查 GitHub Release 上的新版本；发现更新后由更新窗口显示进度与结果。</p>
+          </header>
+          <AboutContent :info="appInfo" :error="infoError" :show-hero="false" :show-info="false" :show-update="true" />
+        </section>
+
+        <section v-show="activeTab === 'about'" class="pane">
+          <header class="pane__head">
+            <h3>关于</h3>
+            <p>当前版本、运行目录与仓库地址。</p>
+          </header>
+          <AboutContent :info="appInfo" :error="infoError" :show-update="false" />
+        </section>
       </div>
     </div>
 
     <template #footer>
-      <span v-if="dirty" class="foot-hint">有未保存的更改</span>
-      <button v-if="dirty" class="btn btn-sm" @click="revert">还原</button>
-      <button class="btn btn-sm" @click="restoreDefaults"><Icon name="refresh" :size="13" /> 恢复默认</button>
-      <span class="grow"></span>
-      <button class="btn" @click="cancel">取消</button>
-      <button class="btn btn-primary" :disabled="!dirty" @click="save"><Icon name="save" :size="13" /> 保存设置</button>
+      <template v-if="activeTab === 'about' || activeTab === 'update'">
+        <span class="grow"></span>
+        <button class="btn" @click="cancel">关闭</button>
+      </template>
+      <template v-else>
+        <span v-if="dirty" class="foot-hint">有未保存的更改</span>
+        <button v-if="dirty" class="btn btn-sm" @click="revert">还原</button>
+        <button class="btn btn-sm" @click="restoreDefaults"><Icon name="refresh" :size="13" /> 恢复默认</button>
+        <span class="grow"></span>
+        <button class="btn" @click="cancel">取消</button>
+        <button class="btn btn-primary" :disabled="!dirty" @click="save"><Icon name="save" :size="13" /> 保存设置</button>
+      </template>
     </template>
   </Modal>
 

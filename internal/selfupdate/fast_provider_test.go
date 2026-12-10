@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -45,6 +46,41 @@ func TestFastProviderSkipsAPIWhenUpToDate(t *testing.T) {
 	}
 	if inner.calls != 0 {
 		t.Fatalf("inner provider called %d times, want 0", inner.calls)
+	}
+}
+
+type identityRecorder struct {
+	tag    string
+	name   string
+	size   int64
+	digest []byte
+}
+
+func (r *identityRecorder) SetAssetIdentity(tag, name string, size int64, digest []byte) {
+	r.tag, r.name, r.size, r.digest = tag, name, size, digest
+}
+
+func TestFastProviderPublishesAssetIdentity(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/xywendz/db-fly/releases/tag/v2.0.0")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	digest := []byte{0xaa, 0xbb, 0xcc}
+	release := &updater.Release{
+		Version:      "2.0.0",
+		Artifact:     updater.Artifact{Filename: "app.zip", Size: 42},
+		Verification: &updater.Verification{DigestAlgo: "sha256", Digest: digest},
+		Metadata:     map[string]any{"github.release.tag": "v2.0.0"},
+	}
+	recorder := &identityRecorder{}
+	p := newFastProvider(&countingProvider{rel: release}, recorder)
+	if _, err := p.Check(context.Background(), updater.CheckRequest{CurrentVersion: "v1.0.5"}); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.tag != "v2.0.0" || recorder.name != "app.zip" || recorder.size != 42 || !bytes.Equal(recorder.digest, digest) {
+		t.Fatalf("identity = %+v", recorder)
 	}
 }
 

@@ -1,12 +1,14 @@
 package selfupdate
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -68,7 +70,7 @@ func TestRoundTripCachedResumesPartialDownload(t *testing.T) {
 		}, nil
 	}
 
-	first, err := transport.roundTripCached(req, key, fetch)
+	first, err := transport.roundTripCached(req, key, fetch, resumeIdentity{Tag: "v1", Asset: "asset.zip"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +89,7 @@ func TestRoundTripCachedResumesPartialDownload(t *testing.T) {
 		t.Fatalf("partial cache size = %v, %v; want 3", st, err)
 	}
 
-	second, err := transport.roundTripCached(req, key, fetch)
+	second, err := transport.roundTripCached(req, key, fetch, resumeIdentity{Tag: "v1", Asset: "asset.zip"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +140,7 @@ func TestRoundTripCachedRangeIgnoredRestarts(t *testing.T) {
 		}, nil
 	}
 
-	first, err := transport.roundTripCached(req, key, fetch)
+	first, err := transport.roundTripCached(req, key, fetch, resumeIdentity{Tag: "v1", Asset: "asset.zip"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +150,7 @@ func TestRoundTripCachedRangeIgnoredRestarts(t *testing.T) {
 	}
 	_ = first.Body.Close()
 
-	second, err := transport.roundTripCached(req, key, fetch)
+	second, err := transport.roundTripCached(req, key, fetch, resumeIdentity{Tag: "v1", Asset: "asset.zip"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +221,7 @@ func TestGitHubAssetTransportRoundTripResumes(t *testing.T) {
 	transport.cache = cache
 	req := httptest.NewRequest(http.MethodGet,
 		"https://github.com/xywendz/db-fly/releases/download/v1/asset.zip", nil)
-	key := server.URL + "\x00v1\x00asset.zip"
+	key := (resumeIdentity{Tag: "v1", Asset: "asset.zip"}).key(server.URL)
 
 	first, err := transport.RoundTrip(req)
 	if err != nil {
@@ -248,6 +250,127 @@ func TestGitHubAssetTransportRoundTripResumes(t *testing.T) {
 	}
 	if _, err := os.Stat(cache.dataPath(key)); !os.IsNotExist(err) {
 		t.Fatalf("cache should be removed after a complete read, stat err = %v", err)
+	}
+}
+
+func TestResumeIdentityKeyIncludesReleaseFields(t *testing.T) {
+	base := "https://api.github.com"
+	id := resumeIdentity{Tag: "v1", Asset: "app.zip", Size: 100, Digest: strings.Repeat("a", 64)}
+	key := id.key(base)
+	if key != (resumeIdentity{Tag: "v1", Asset: "app.zip", Size: 100, Digest: strings.Repeat("a", 64)}).key(base) {
+		t.Fatal("identical identities must produce the same key")
+	}
+	variants := []resumeIdentity{
+		{Tag: "v2", Asset: "app.zip", Size: 100, Digest: id.Digest},
+		{Tag: "v1", Asset: "other.zip", Size: 100, Digest: id.Digest},
+		{Tag: "v1", Asset: "app.zip", Size: 101, Digest: id.Digest},
+		{Tag: "v1", Asset: "app.zip", Size: 100, Digest: strings.Repeat("b", 64)},
+	}
+	for _, variant := range variants {
+		if variant.key(base) == key {
+			t.Errorf("identity %+v must not share the cache key", variant)
+		}
+	}
+}
+
+func TestResumeCacheMetaAndPrune(t *testing.T) {
+	cache := &resumeCache{dir: t.TempDir()}
+	key := "asset-key"
+	id := resumeIdentity{Tag: "v1", Asset: "app.zip", Size: 6, Digest: strings.Repeat("a", 64)}
+	f, err := cache.begin(key, "etag-1", "Mon, 01 Jan 2026 00:00:00 GMT", id.Size, id.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, metaPath := cache.paths(key)
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta resumeMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Key != key || meta.ETag != "etag-1" || meta.Size != id.Size || meta.Digest != id.Digest || meta.UpdatedAt.IsZero() {
+		t.Fatalf("unexpected meta: %+v", meta)
+	}
+	if _, err := os.Stat(metaPath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("atomic write left a .tmp file: %v", err)
+	}
+
+	tmpPath := metaPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte("interrupted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(cache.dir, "orphan"+resumeDataExt)
+	if err := os.WriteFile(orphan, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cache.prune(resumeCacheTTL)
+	if _, err := os.Stat(cache.dataPath(key)); err != nil {
+		t.Fatalf("live partial was pruned: %v", err)
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf(".tmp file was not pruned: %v", err)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("orphan .part was not pruned: %v", err)
+	}
+
+	meta.UpdatedAt = time.Now().Add(-8 * 24 * time.Hour)
+	if err := cache.writeMeta(metaPath, meta); err != nil {
+		t.Fatal(err)
+	}
+	cache.prune(resumeCacheTTL)
+	if _, err := os.Stat(cache.dataPath(key)); !os.IsNotExist(err) {
+		t.Fatalf("expired partial survived prune: %v", err)
+	}
+	if _, err := os.Stat(metaPath); !os.IsNotExist(err) {
+		t.Fatalf("expired meta survived prune: %v", err)
+	}
+}
+
+func TestResumeCacheLoadRejectsInconsistentMeta(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	newCache := func(meta resumeMeta) (*resumeCache, string) {
+		t.Helper()
+		cache := &resumeCache{dir: t.TempDir()}
+		key := "key"
+		f, err := cache.begin(key, "etag", "", 6, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.Write([]byte("abc"))
+		_ = f.Close()
+		_, metaPath := cache.paths(key)
+		if err := cache.writeMeta(metaPath, meta); err != nil {
+			t.Fatal(err)
+		}
+		return cache, key
+	}
+	valid := resumeMeta{Key: "key", ETag: "etag", Size: 6, Digest: digest, UpdatedAt: time.Now()}
+	cache, key := newCache(valid)
+	if offset, _, _, ok := cache.load(key); !ok || offset != 3 {
+		t.Fatalf("valid cache: offset=%d ok=%v", offset, ok)
+	}
+
+	for name, meta := range map[string]resumeMeta{
+		"size smaller than data": {Key: "key", Size: 2, Digest: digest, UpdatedAt: time.Now()},
+		"size equal to data":     {Key: "key", Size: 3, Digest: digest, UpdatedAt: time.Now()},
+		"malformed digest":       {Key: "key", Size: 6, Digest: "zz", UpdatedAt: time.Now()},
+		"expired":                {Key: "key", Size: 6, Digest: digest, UpdatedAt: time.Now().Add(-8 * 24 * time.Hour)},
+	} {
+		cache, key := newCache(meta)
+		if _, _, _, ok := cache.load(key); ok {
+			t.Errorf("%s: cache should have been rejected", name)
+		}
 	}
 }
 

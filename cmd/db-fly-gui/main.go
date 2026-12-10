@@ -183,6 +183,11 @@ func main() {
 		}
 		go checkUpdates(wailsApp)
 	})
+	// 设置：唤起窗口后让前端打开与工具栏入口同一个设置弹窗。
+	trayMenu.Add("设置").OnClick(func(_ *application.Context) {
+		window.Show().Focus()
+		wailsApp.Event.Emit(settingsEvent)
+	})
 	// 关于：主窗口的「关于 db-fly」弹窗已包含版本、数据目录、已注册类型与更新入口，
 	// 这里先唤起窗口再让前端打开该弹窗，避免两套「关于」内容各自漂移。
 	trayMenu.Add("关于 db-fly").OnClick(func(_ *application.Context) {
@@ -202,7 +207,10 @@ func main() {
 
 // aboutEvent 由托盘「关于」发出，前端收到后在主窗口里打开「关于 db-fly」弹窗
 // （与工具栏入口共用同一个 Modal，见 frontend/src/App.vue）。
-const aboutEvent = "db-fly:about"
+const (
+	aboutEvent    = "db-fly:about"
+	settingsEvent = "db-fly:settings"
+)
 
 // checkUpdates 触发一次用户可见的更新检查：Wails 会打开内置更新窗口，
 // 无论是否有新版本都会给出结果。并发请求由 selfupdate 内部合并。

@@ -26,11 +26,53 @@ type resumeCache struct {
 	dir string
 }
 
+const (
+	// resumeCacheTTL bounds how long an interrupted download stays reusable.
+	// Older entries are pruned during Init, before any update can start.
+	resumeCacheTTL = 7 * 24 * time.Hour
+	resumeMetaExt  = ".json"
+	resumeDataExt  = ".part"
+)
+
+// resumeMeta describes one cached partial download. Size and Digest identify
+// the complete artifact the prefix belongs to; they are stored alongside the
+// HTTP validators so a stale or mismatched entry can be discarded before it
+// is ever stitched into a response.
 type resumeMeta struct {
 	Key          string    `json:"key"`
 	ETag         string    `json:"etag,omitempty"`
 	LastModified string    `json:"last_modified,omitempty"`
+	Size         int64     `json:"size,omitempty"`
+	Digest       string    `json:"digest,omitempty"` // hex-encoded SHA-256 of the complete asset
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// resumeIdentity is the release-level identity of a cached asset. The cache
+// key hashes all four fields, so a re-published tag with a different asset
+// size or digest can never reuse bytes from the old release.
+type resumeIdentity struct {
+	Tag    string
+	Asset  string
+	Size   int64
+	Digest string
+}
+
+func (id resumeIdentity) key(base string) string {
+	return strings.Join([]string{
+		base,
+		id.Tag,
+		id.Asset,
+		strconv.FormatInt(id.Size, 10),
+		id.Digest,
+	}, "\x00")
+}
+
+func isHexSHA256(value string) bool {
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 func newResumeCache() *resumeCache {
@@ -44,7 +86,7 @@ func newResumeCache() *resumeCache {
 func (c *resumeCache) paths(key string) (data, meta string) {
 	sum := sha256.Sum256([]byte(key))
 	name := hex.EncodeToString(sum[:])
-	return filepath.Join(c.dir, name+".part"), filepath.Join(c.dir, name+".json")
+	return filepath.Join(c.dir, name+resumeDataExt), filepath.Join(c.dir, name+resumeMetaExt)
 }
 
 func (c *resumeCache) dataPath(key string) string {
@@ -74,12 +116,86 @@ func (c *resumeCache) load(key string) (offset int64, etag, lastModified string,
 		c.remove(key)
 		return 0, "", "", false
 	}
+	// A cached prefix is only trustworthy while its validators are fresh and
+	// consistent with the artifact identity recorded when it was created.
+	now := time.Now()
+	if meta.UpdatedAt.IsZero() || now.Sub(meta.UpdatedAt) > resumeCacheTTL || meta.UpdatedAt.After(now.Add(time.Hour)) {
+		c.remove(key)
+		return 0, "", "", false
+	}
+	if meta.Digest != "" && !isHexSHA256(meta.Digest) {
+		c.remove(key)
+		return 0, "", "", false
+	}
+	if meta.Size > 0 && st.Size() >= meta.Size {
+		// A full-sized leftover was never committed by the updater; resuming
+		// it would only produce a 416, so start over instead.
+		c.remove(key)
+		return 0, "", "", false
+	}
 	return st.Size(), meta.ETag, meta.LastModified, true
+}
+
+// writeMeta replaces the metadata file atomically. A crash while writing can
+// leave a .tmp file, which prune removes on the next Init.
+func (c *resumeCache) writeMeta(metaPath string, meta resumeMeta) error {
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	tmp := metaPath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, metaPath)
+}
+
+// prune removes expired metadata, its partial data, orphaned partials and
+// interrupted metadata writes. It runs before any update flow starts.
+func (c *resumeCache) prune(maxAge time.Duration) {
+	if c == nil || c.dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(name, resumeMetaExt+".tmp") {
+			_ = os.Remove(filepath.Join(c.dir, name))
+			continue
+		}
+		if !strings.HasSuffix(name, resumeMetaExt) {
+			continue
+		}
+		metaPath := filepath.Join(c.dir, name)
+		raw, readErr := os.ReadFile(metaPath)
+		var meta resumeMeta
+		expired := readErr != nil || json.Unmarshal(raw, &meta) != nil || meta.Key == "" ||
+			meta.UpdatedAt.IsZero() || now.Sub(meta.UpdatedAt) > maxAge ||
+			meta.UpdatedAt.After(now.Add(time.Hour))
+		if expired {
+			_ = os.Remove(metaPath)
+			_ = os.Remove(strings.TrimSuffix(metaPath, resumeMetaExt) + resumeDataExt)
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, resumeDataExt) {
+			continue
+		}
+		metaPath := filepath.Join(c.dir, strings.TrimSuffix(name, resumeDataExt)+resumeMetaExt)
+		if _, err := os.Stat(metaPath); err != nil {
+			_ = os.Remove(filepath.Join(c.dir, name))
+		}
+	}
 }
 
 // begin creates a fresh partial entry and returns an append-only writer for
 // the bytes as they are delivered to the updater.
-func (c *resumeCache) begin(key, etag, lastModified string) (*os.File, error) {
+func (c *resumeCache) begin(key, etag, lastModified string, size int64, digest string) (*os.File, error) {
 	if c == nil || c.dir == "" {
 		return nil, os.ErrInvalid
 	}
@@ -87,19 +203,25 @@ func (c *resumeCache) begin(key, etag, lastModified string) (*os.File, error) {
 		return nil, err
 	}
 	dataPath, metaPath := c.paths(key)
-	raw, err := json.Marshal(resumeMeta{
-		Key:          key,
-		ETag:         etag,
-		LastModified: lastModified,
-		UpdatedAt:    time.Now(),
-	})
+	// Truncate data first, then publish matching metadata atomically: a crash
+	// can then only leave a partial file without metadata, which prune drops.
+	appendFile, err := os.OpenFile(dataPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(metaPath, raw, 0o600); err != nil {
+	meta := resumeMeta{
+		Key:          key,
+		ETag:         etag,
+		LastModified: lastModified,
+		Size:         size,
+		Digest:       digest,
+		UpdatedAt:    time.Now(),
+	}
+	if err := c.writeMeta(metaPath, meta); err != nil {
+		_ = appendFile.Close()
 		return nil, err
 	}
-	return os.OpenFile(dataPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	return appendFile, nil
 }
 
 // continueAt opens the existing partial entry for appending after a 206.
@@ -144,8 +266,8 @@ func (c *resumeCache) wrapResponse(resp *http.Response, key string, prefix *os.F
 	return resp
 }
 
-func (c *resumeCache) wrapFresh(resp *http.Response, key string) *http.Response {
-	appendFile, err := c.begin(key, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"))
+func (c *resumeCache) wrapFresh(resp *http.Response, key string, id resumeIdentity) *http.Response {
+	appendFile, err := c.begin(key, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), id.Size, id.Digest)
 	if err != nil {
 		log.Printf("selfupdate: 更新缓存不可用，本次不做续传: %v", err)
 		return resp
@@ -261,9 +383,7 @@ func (b *resumeBody) Close() error {
 		var meta resumeMeta
 		if readErr == nil && json.Unmarshal(raw, &meta) == nil && meta.Key == b.key {
 			meta.UpdatedAt = time.Now()
-			if encoded, marshalErr := json.Marshal(meta); marshalErr == nil {
-				_ = os.WriteFile(metaPath, encoded, 0o600)
-			}
+			_ = b.cache.writeMeta(metaPath, meta)
 		}
 	}
 	return err
