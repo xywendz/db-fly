@@ -80,6 +80,11 @@ func selectDialect() sqlkit.SelectDialect {
 			}
 			return ""
 		},
+		// T-SQL 的 OFFSET 必须搭配 ORDER BY；派生表同样需要别名。
+		PageText: func(text string, limit, offset int) string {
+			return fmt.Sprintf("SELECT * FROM (%s) AS dbfly_page ORDER BY (SELECT NULL) OFFSET %d ROWS FETCH NEXT %d ROWS ONLY",
+				text, offset, limit)
+		},
 	}
 }
 

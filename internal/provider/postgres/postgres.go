@@ -181,6 +181,10 @@ func (s *session) Query() domain.QueryExecutor {
 				}
 				return " LIMIT " + strconv.Itoa(limit)
 			},
+			PageText: func(text string, limit, offset int) string {
+				return "SELECT * FROM (" + text + ") AS dbfly_page LIMIT " +
+					strconv.Itoa(limit) + " OFFSET " + strconv.Itoa(offset)
+			},
 		},
 	}
 }

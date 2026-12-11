@@ -101,6 +101,49 @@ func TestBuildPreviewDialects(t *testing.T) {
 	}
 }
 
+func TestBuildPreviewTextPaging(t *testing.T) {
+	q := domain.Query{
+		Text:      "SELECT id, name FROM users WHERE age > 18 ORDER BY id;",
+		TextPaged: true,
+		MaxRows:   50,
+		Offset:    100,
+	}
+	pageText := func(text string, limit, offset int) string {
+		return "SELECT * FROM (" + text + ") AS p LIMIT " + strconv.Itoa(limit) + " OFFSET " + strconv.Itoa(offset)
+	}
+
+	got, err := BuildPreview(SelectDialect{PageText: pageText}, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "SELECT * FROM (SELECT id, name FROM users WHERE age > 18 ORDER BY id) AS p LIMIT 50 OFFSET 100"
+	if got != want {
+		t.Fatalf("自定义 SQL 分页语句错误:\n got: %s\nwant: %s", got, want)
+	}
+
+	// 首页偏移为 0 时不包装语句，保持原始 SQL。
+	first := q
+	first.Offset = 0
+	got, err = BuildPreview(SelectDialect{PageText: pageText}, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != strings.TrimSpace(q.Text) {
+		t.Fatalf("首页不应包装语句: %s", got)
+	}
+
+	// 未配置方言分页器时明确报错，而不是静默返回全量结果。
+	if _, err := BuildPreview(SelectDialect{}, q); err == nil {
+		t.Fatal("方言不支持文本分页时应返回错误")
+	}
+	// 未开启 TextPaged 时仍禁止把分页偏移用于自定义 SQL。
+	plain := q
+	plain.TextPaged = false
+	if _, err := BuildPreview(SelectDialect{PageText: pageText}, plain); err == nil {
+		t.Fatal("未开启文本分页时应拒绝 offset")
+	}
+}
+
 func TestBuildConditionsAndOrderTerms(t *testing.T) {
 	where, err := BuildConditions([]domain.FilterCondition{
 		{Column: "name", Operator: "LIKE", Value: "A'%"},

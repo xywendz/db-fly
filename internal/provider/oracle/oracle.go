@@ -133,6 +133,11 @@ func (s *session) Query() domain.QueryExecutor {
 					}
 					return " FETCH FIRST " + strconv.Itoa(limit) + " ROWS ONLY"
 				},
+				// Oracle 派生表别名不能带 AS。
+				PageText: func(text string, limit, offset int) string {
+					return "SELECT * FROM (" + text + ") dbfly_page OFFSET " +
+						strconv.Itoa(offset) + " ROWS FETCH NEXT " + strconv.Itoa(limit) + " ROWS ONLY"
+				},
 			},
 		},
 	}

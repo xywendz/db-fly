@@ -102,6 +102,13 @@ func parseQuerySpec(q domain.Query) (*querySpec, error) {
 // 结构化条件（Conditions / OrderTerms）优先于自由文本 filter / sort JSON；
 // 两者都不存在时保持原样（通常是全文扫描或文档内嵌的 filter）。
 func applyBrowseConditions(spec *querySpec, q domain.Query) error {
+	// 查询页翻页时以分页参数为准，避免文本内自带的 skip/limit 让每页行数错位。
+	if q.TextPaged {
+		spec.Skip = int64(q.Offset)
+		if q.MaxRows > 0 {
+			spec.Limit = int64(q.MaxRows) + 1
+		}
+	}
 	hasStructured := len(q.Conditions) > 0 || len(q.OrderTerms) > 0
 	hasText := strings.TrimSpace(q.Filter) != "" || strings.TrimSpace(q.Sort) != ""
 	// 聚合管道模式不允许再叠加浏览过滤/排序，应直接写在 pipeline 里。

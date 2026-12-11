@@ -19,6 +19,11 @@ func stripKeyword(text, keyword string) string {
 	return text
 }
 
+// trimTrailingSemicolon 去掉用户 SQL 末尾的分号，便于作为派生表嵌入分页语句。
+func trimTrailingSemicolon(text string) string {
+	return strings.TrimRight(strings.TrimSpace(text), "; \t\r\n")
+}
+
 // ParseFilterSort 解析并校验用户输入的表浏览过滤/排序条件。
 //
 //   - filter: SQL WHERE 表达式，如 "age > 18 AND status = 'A'"；也允许带 WHERE 前缀。
@@ -221,6 +226,9 @@ type SelectDialect struct {
 	LimitSuffix func(limit, offset int) string
 	// PageOrderBy 是 offset > 0 且用户未指定排序时的兜底排序（SQL Server 的 OFFSET 必须有 ORDER BY）。
 	PageOrderBy string
+	// PageText 把用户自定义 SQL 包装成分页查询；仅在 Query.TextPaged 为 true 时使用。
+	// 方言差异（派生表别名、Oracle 不允许 AS、T-SQL 必须 ORDER BY）由此函数封装。
+	PageText func(text string, limit, offset int) string
 }
 
 // BuildPreview 生成表数据浏览语句，或原样返回用户自定义 SQL。
@@ -230,13 +238,25 @@ func BuildPreview(d SelectDialect, query domain.Query) (string, error) {
 		return "", domain.NewError(domain.CodeUnsupported, "sqlkit.query",
 			"该模块只支持 SQL，收到 %q", query.Language)
 	}
-	hasConditions := len(query.Conditions) > 0 || len(query.OrderTerms) > 0 || query.Offset > 0
-	if strings.TrimSpace(query.Text) != "" {
+	hasConditions := len(query.Conditions) > 0 || len(query.OrderTerms) > 0 ||
+		(query.Offset > 0 && !query.TextPaged)
+	if text := strings.TrimSpace(query.Text); text != "" {
 		if strings.TrimSpace(query.Filter) != "" || strings.TrimSpace(query.Sort) != "" || hasConditions {
 			return "", domain.NewError(domain.CodeValidation, "sqlkit.query",
 				"过滤/排序/分页条件仅用于表数据浏览，不能与自定义 SQL 同时使用")
 		}
-		return strings.TrimSpace(query.Text), nil
+		if query.TextPaged && query.Offset > 0 {
+			if d.PageText == nil {
+				return "", domain.NewError(domain.CodeUnsupported, "sqlkit.query",
+					"当前数据库方言不支持自定义 SQL 分页")
+			}
+			limit := query.MaxRows
+			if limit <= 0 {
+				limit = domain.DefaultMaxRows
+			}
+			return d.PageText(trimTrailingSemicolon(text), limit, query.Offset), nil
+		}
+		return text, nil
 	}
 	if query.Ref.Name == "" {
 		return "", domain.NewError(domain.CodeValidation, "sqlkit.query", "查询内容不能为空")

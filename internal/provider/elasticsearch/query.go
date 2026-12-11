@@ -97,14 +97,17 @@ func parseSearchSpec(q domain.Query, cfg domain.ConnectionConfig) (*searchSpec, 
 				"排序条件必须是 JSON（如 [{\"created_at\":{\"order\":\"desc\"}}]）")
 		}
 	}
-	if q.Offset > 0 {
+	if q.TextPaged || q.Offset > 0 {
 		body["from"] = q.Offset
 	}
 	limit := q.MaxRows
 	if limit <= 0 {
 		limit = domain.DefaultMaxRows
 	}
-	if userSize := numberFromAny(body["size"]); userSize > 0 {
+	if q.TextPaged {
+		// 查询页翻页时以分页参数为准，忽略 DSL 里自带的 size。
+		body["size"] = limit + 1
+	} else if userSize := numberFromAny(body["size"]); userSize > 0 {
 		body["size"] = minInt(int(userSize), limit+1)
 	} else {
 		body["size"] = limit + 1

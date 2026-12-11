@@ -83,7 +83,7 @@
 
 ### 多查询语言，统一的呈现
 
-SQL、MongoDB filter / aggregation pipeline、Elasticsearch DSL、Redis 原生命令，共用一套编辑器与结果视图：多结果集页签、JSON 文档树、行数上限与截断提示。上图即是同一条 SQL 的执行结果 —— 语法高亮、结果集网格与耗时统计在一屏内完成。
+SQL、MongoDB filter / aggregation pipeline、Elasticsearch DSL、Redis 原生命令，共用一套编辑器与结果视图：多结果集页签、JSON 文档树、行数上限与截断提示。查询结果可按「每页行数 + 上一页 / 下一页」继续翻页（SQL / MongoDB / Elasticsearch），每次翻页重新执行并把分页条件下推到数据库；Redis 命令不提供通用分页。上图即是同一条 SQL 的执行结果 —— 语法高亮、结果集网格与耗时统计在一屏内完成。
 
 ### 导入导出：能出去，也能原样回来
 

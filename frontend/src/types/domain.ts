@@ -290,6 +290,8 @@ export interface Query {
   conditions?: FilterCondition[];
   order_terms?: SortTerm[];
   offset?: number;
+  /** 自定义 SQL / DSL 也按 offset + max_rows 分页（查询页翻页时置 true）。 */
+  page_text?: boolean;
   max_rows?: number;
   timeout_sec?: number;
   read_only?: boolean;

@@ -436,7 +436,10 @@ type Query struct {
 	Conditions []FilterCondition `json:"conditions,omitempty"`
 	OrderTerms []SortTerm        `json:"order_terms,omitempty"`
 	// Offset 是分页偏移，由各模块生成方言分页子句。
-	Offset     int  `json:"offset,omitempty"`
+	Offset int `json:"offset,omitempty"`
+	// TextPaged 表示自定义 SQL 文本也要按 Offset / MaxRows 分页：
+	// 关系型模块把 Text 包装为方言分页子查询，文档型模块让 Offset 覆盖文本内的 skip/from。
+	TextPaged  bool `json:"page_text,omitempty"`
 	MaxRows    int  `json:"max_rows,omitempty"`
 	TimeoutSec int  `json:"timeout_sec,omitempty"`
 	ReadOnly   bool `json:"read_only,omitempty"`

@@ -68,7 +68,7 @@ db-fly 是一个**模块化、多数据库、跨平台**的数据库客户端：
 - Redis 原生命令、SCAN 键浏览、string/hash/list/set/zset 值展开、逻辑库切换、只读连接拒绝写命令。
 - 表数据浏览支持 filter / sort：关系型为 `WHERE` / `ORDER BY` 片段，MongoDB 为 filter / sort 的 Extended JSON，Redis 的 filter 为键匹配模式。
 - 关系型 GUI 另提供结构化「过滤 / 排序」构建器：多条字段条件（含 AND/OR 连接词与操作符白名单）、多条升序/降序排序项，`Query.Conditions` / `Query.OrderTerms` 由 `sqlkit` 按方言引用标识符、转义字面量；`Query.Offset` 驱动五种方言的分页（MySQL/PG/SQLite `LIMIT n OFFSET m`、SQL Server `OFFSET m ROWS FETCH NEXT n ROWS ONLY`、Oracle 同 ANSI 分页）。
-- 结果集：多结果集页签、列式表格、JSON 文档树、行数上限与截断提示。
+- 结果集：多结果集页签、列式表格、JSON 文档树、行数上限与截断提示；查询页支持按每页行数重新执行并翻页（`page_text` 下推 offset，SQL 按方言包装分页子查询，Mongo/ES 覆盖文本内的 skip/from；Redis 命令无通用分页语义，不显示分页控件）。
 - 输出：`table` / `json` / `csv`；CSV 支持多结果集分文件导出。
 
 **结构与脚本**

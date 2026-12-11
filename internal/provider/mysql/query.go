@@ -191,5 +191,9 @@ func selectDialect() sqlkit.SelectDialect {
 			}
 			return fmt.Sprintf(" LIMIT %d", limit)
 		},
+		// 自定义 SQL 分页：派生表必须有别名。
+		PageText: func(text string, limit, offset int) string {
+			return fmt.Sprintf("SELECT * FROM (%s) AS dbfly_page LIMIT %d OFFSET %d", text, limit, offset)
+		},
 	}
 }

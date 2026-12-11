@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useWorkspace, type Tab } from "@/stores/workspace";
+import { useSettings } from "@/stores/settings";
 import * as api from "@/api/client";
 import type { QueryOutcome, SavedQuery } from "@/types/domain";
 import ResultGrid from "./ResultGrid.vue";
@@ -9,6 +10,7 @@ import Icon from "./ui/Icon.vue";
 
 const props = defineProps<{ tab: Tab }>();
 const store = useWorkspace();
+const settings = useSettings();
 
 const outcome = ref<QueryOutcome | null>(null);
 const loading = ref(false);
@@ -38,7 +40,18 @@ const sql = computed({
 const placeholder = computed(() => language.value === "es_dsl"
   ? '输入 JSON DSL，例如 {"index":"users","query":{"match_all":{}},"size":100}  ·  Ctrl+Enter 执行 · Ctrl+Space 提示'
   : `在此输入 ${language.value} 语句…  Ctrl+Enter 执行 · Ctrl+Space 提示`);
-const rowCount = computed(() => outcome.value?.pages.reduce((n, p) => n + p.rows.length, 0) ?? 0);
+const rowCount = computed(() => outcome.value?.pages.reduce((n, p) => n + (p.rows?.length ?? 0), 0) ?? 0);
+
+// 查询页分页：每页重新执行查询，由后端把 offset / max_rows 下推到数据库。
+// Redis 命令没有通用分页语义，因此仅对 SQL / Mongo filter / ES DSL 开放。
+const pageSize = ref(settings.state.pageSize || 200);
+const page = ref(1);
+const pagingSupported = computed(() => ["sql", "mongo_filter", "es_dsl"].includes(language.value));
+const maxPageRows = computed(() =>
+  Math.max(0, ...(outcome.value?.pages ?? []).map((p) => p.rows?.length ?? 0)),
+);
+const canPrev = computed(() => page.value > 1);
+const canNext = computed(() => pagingSupported.value && maxPageRows.value >= pageSize.value);
 
 // 去掉注释与字符串后按分句判断，命中 UPDATE / DELETE 时结果区展示影响行数。
 function hasMutation(text: string) {
@@ -61,14 +74,20 @@ onMounted(() => {
   if (!store.dbCache[props.tab.conn]) store.loadDatabases(props.tab.conn).catch(() => {});
 });
 
-async function run(explain: boolean) {
+async function run(explain: boolean, delta = 0) {
   if (!sql.value.trim()) {
     error.value = "请输入要执行的语句。";
     return;
   }
+  // 翻页只在已有查询结果上进行；执行计划与写语句不分页。
+  if (delta !== 0 && (!outcome.value || executedMutation.value)) return;
+  const nextPage = delta === 0 ? 1 : page.value + delta;
+  if (nextPage < 1 || (delta > 0 && !canNext.value)) return;
+  const paged = !explain && pagingSupported.value;
+
   loading.value = true;
   error.value = "";
-  outcome.value = null;
+  if (delta === 0) outcome.value = null;
   executedMutation.value = hasMutation(sql.value);
   try {
     const req = {
@@ -77,15 +96,25 @@ async function run(explain: boolean) {
         language: language.value,
         text: sql.value,
         database: database.value || undefined,
+        ...(paged
+          ? {
+              offset: (nextPage - 1) * pageSize.value,
+              max_rows: pageSize.value,
+              page_text: true,
+            }
+          : {}),
       },
     };
     outcome.value = explain ? await api.explainQuery(req) : await api.executeQuery(req);
+    page.value = nextPage;
     props.tab.dirty = false;
     const summary = explain
       ? "执行计划完成"
       : executedMutation.value
         ? `执行完成 · 影响 ${affectedCount.value} 行`
-        : `查询完成 · ${rowCount.value} 行`;
+        : paged
+          ? `查询完成 · 第 ${nextPage} 页 · ${rowCount.value} 行`
+          : `查询完成 · ${rowCount.value} 行`;
     store.setStatus(summary, "ok");
   } catch (e: any) {
     error.value = e?.message ?? String(e);
@@ -95,10 +124,22 @@ async function run(explain: boolean) {
   }
 }
 
+function goPage(delta: number) {
+  run(false, delta);
+}
+
+function onPageSizeChange(e: Event) {
+  const next = Math.max(10, Math.min(5000, Number((e.target as HTMLInputElement).value) || pageSize.value));
+  pageSize.value = next;
+  settings.update({ pageSize: next });
+  if (outcome.value) run(false);
+}
+
 function clearResult() {
   outcome.value = null;
   executedMutation.value = false;
   error.value = "";
+  page.value = 1;
 }
 
 async function saveFavorite() {
@@ -167,6 +208,19 @@ onUnmounted(stopResize);
         <option value="">（连接默认）</option>
         <option v-for="d in databases" :key="d.name" :value="d.name">{{ d.name }}</option>
       </select>
+
+      <template v-if="pagingSupported && (outcome || loading) && !executedMutation">
+        <span class="divider-v"></span>
+        <button class="btn btn-icon" :disabled="loading || !canPrev" title="上一页（重新执行查询）" @click="goPage(-1)">
+          <Icon name="chevron-left" :size="14" />
+        </button>
+        <span class="nowrap dim">第 {{ page }} 页</span>
+        <button class="btn btn-icon" :disabled="loading || !canNext" title="下一页（重新执行查询）" @click="goPage(1)">
+          <Icon name="chevron-right" :size="14" />
+        </button>
+        <span class="dim" style="font-size: 11px">每页</span>
+        <input type="number" :value="pageSize" style="width: 70px" min="10" max="5000" title="每页行数（修改后从第 1 页重新查询）" @change="onPageSizeChange" />
+      </template>
 
       <span class="grow"></span>
       <span class="badge badge-accent">{{ language }}</span>
