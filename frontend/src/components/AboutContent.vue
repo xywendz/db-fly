@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref } from "vue";
-import { checkForUpdates, runtimeMode } from "@/runtime";
+import { runtimeMode } from "@/runtime";
 import type { AppInfo } from "@/types/domain";
+import { useUpdate } from "@/stores/update";
 import Icon from "./ui/Icon.vue";
+import UpdatePanel from "./UpdatePanel.vue";
 
 // 关于弹窗与设置页的「关于 / 更新」分组共用这一份内容，避免两处展示漂移。
 withDefaults(
@@ -16,23 +17,9 @@ withDefaults(
   { error: "", showHero: true, showInfo: true, showUpdate: false },
 );
 
-const checking = ref(false);
-const updateStatus = ref("");
-
-async function requestUpdateCheck() {
-  checking.value = true;
-  updateStatus.value = "正在请求更新检查…";
-  try {
-    await checkForUpdates();
-    updateStatus.value = runtimeMode === "gui"
-      ? "已向更新器发起检查，请在弹出的更新窗口查看结果。"
-      : "当前为 Web 模式，请在服务端执行更新。";
-  } catch (e: any) {
-    updateStatus.value = `检查更新失败：${e?.message ?? e}`;
-  } finally {
-    checking.value = false;
-  }
-}
+// 更新进度由后端推送，界面只渲染；这里不再有「已向更新器发起检查」这类
+// 一次性提示——状态面板本身就是结果。
+const update = useUpdate();
 </script>
 
 <template>
@@ -86,12 +73,14 @@ async function requestUpdateCheck() {
       <div class="about-update-title"><Icon name="download" :size="15" /> 软件更新</div>
       <div class="about-update-row">
         <span class="about-value mono">{{ info?.version || "—" }}</span>
-        <button class="btn btn-primary" :disabled="checking" @click="requestUpdateCheck">
-          <Icon name="refresh" :size="13" /> {{ checking ? "检查中…" : "检查更新" }}
+        <button class="btn btn-primary" :disabled="update.busy" @click="update.start()">
+          <Icon name="refresh" :size="13" /> {{ update.busy ? "更新中…" : "检查更新" }}
         </button>
       </div>
-      <p class="about-update-status" :class="{ 'about-update-error': updateStatus.startsWith('检查更新失败') }">
-        {{ updateStatus || "从 GitHub Release 检查是否有新版本" }}
+      <!-- 进度就地显示在按钮下方，不再弹出独立窗口；关闭本页不影响下载。 -->
+      <UpdatePanel />
+      <p v-if="!update.visible" class="about-update-status">
+        检查 GitHub Release 上的新版本；下载完成后自动替换程序并重启。
       </p>
     </div>
   </div>
@@ -118,7 +107,6 @@ async function requestUpdateCheck() {
 .about-link { color: var(--accent); text-decoration: none; word-break: break-all; }
 .about-link:hover { text-decoration: underline; }
 .about-update-title { display: flex; align-items: center; gap: 6px; font-size: var(--fs-xs); font-weight: 600; }
-.about-update-row { display: flex; align-items: center; gap: 10px; padding-top: 6px; }
-.about-update-status { margin: 9px 0 0; font-size: var(--fs-xxs); color: var(--text-faint); line-height: 1.5; }
-.about-update-status.about-update-error { color: var(--danger); }
+.about-update-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
+.about-update-status { margin: 4px 0 0; font-size: var(--fs-xxs); color: var(--text-faint); line-height: 1.5; }
 </style>

@@ -118,8 +118,17 @@ func main() {
 		},
 	})
 
-	// GitHub Release 自动更新：启动后检查一次，此后每 6 小时轮询；发现新版本时
-	// 由 Wails 内置更新窗口展示下载进度、校验结果和“重启并应用”按钮。
+	// 创建应用后注入事件发射器：Bridge 通过包级变量把进度/通知转发到 wails 事件总线。
+	bus := emitter{wailsApp: wailsApp}
+	bridge.SetDefaultEmitter(bus)
+	core.SetEmitter(bus)
+	// 更新状态同样走事件总线：前端底部进度面板是唯一展示位置。
+	// 必须在 Init / StartBackgroundChecks 之前注册，后台检查的首个事件才不会丢。
+	selfupdate.SetEmitter(bus.Emit)
+
+	// GitHub Release 自动更新：启动后检查一次，此后每 6 小时轮询。
+	// 更新过程不打开独立窗口——进度通过事件总线推送到主窗口底部面板，
+	// 因此关闭设置页/关于弹窗都不会中断下载；下载校验完成后自动重启替换 exe。
 	//
 	// updatesReady / updateInitErr 记录自动更新是否可用：托盘「检查更新」需要据此
 	// 给出可读提示——GUI 以 -H windowsgui 编译，没有控制台，log 输出用户看不到。
@@ -139,16 +148,12 @@ func main() {
 	// 而不是只显示一句无效的「已发起检查」。
 	wailsApp.Event.On(selfupdate.CheckEvent, func(_ *application.CustomEvent) {
 		if !updatesReady {
-			showUpdateUnavailable(wailsApp, updateInitErr)
+			selfupdate.ReportUnavailable(updateUnavailableReason(updateInitErr))
 			return
 		}
 		go checkUpdates(wailsApp)
 	})
 
-	// 创建应用后注入事件发射器：Bridge 通过包级变量把进度/通知转发到 wails 事件总线。
-	bus := emitter{wailsApp: wailsApp}
-	bridge.SetDefaultEmitter(bus)
-	core.SetEmitter(bus)
 	// 设备码登录与 Gist 同步在后台静默运行；未登录时每轮立即返回。
 	core.StartSync(wailsApp.Context())
 
@@ -174,14 +179,16 @@ func main() {
 	trayMenu.Add("显示窗口").OnClick(func(_ *application.Context) { window.Show().Focus() })
 	trayMenu.Add("隐藏窗口").OnClick(func(_ *application.Context) { window.Hide() })
 	trayMenu.AddSeparator()
-	// 检查更新：直接触发与前端「关于 → 检查更新」同一套流程，由 Wails 内置更新窗口
-	// 展示进度与结果；自动更新不可用时用系统对话框说明原因（没有控制台可看）。
+	// 检查更新：唤起主窗口，再请前端展开底部更新面板并发起检查。更新不再占用
+	// 独立窗口，进度与结果都在主窗口里；自动更新不可用时同样由面板说明原因
+	// （GUI 没有控制台，log 用户看不到）。
 	trayMenu.Add("检查更新").OnClick(func(_ *application.Context) {
+		window.Show().Focus()
 		if !updatesReady {
-			showUpdateUnavailable(wailsApp, updateInitErr)
+			selfupdate.ReportUnavailable(updateUnavailableReason(updateInitErr))
 			return
 		}
-		go checkUpdates(wailsApp)
+		wailsApp.Event.Emit(selfupdate.RequestEvent)
 	})
 	// 设置：唤起窗口后让前端打开与工具栏入口同一个设置弹窗。
 	trayMenu.Add("设置").OnClick(func(_ *application.Context) {
@@ -212,23 +219,23 @@ const (
 	settingsEvent = "db-fly:settings"
 )
 
-// checkUpdates 触发一次用户可见的更新检查：Wails 会打开内置更新窗口，
-// 无论是否有新版本都会给出结果。并发请求由 selfupdate 内部合并。
+// checkUpdates 触发一次用户可见的更新流程：检查 → 下载 → 校验 → 安装 →
+// 自动重启替换可执行文件。整个过程不打开新窗口，进度由 selfupdate 通过
+// 事件总线推送到主窗口底部；并发请求由 selfupdate 内部合并。
 func checkUpdates(app *application.App) {
 	if app == nil || app.Updater == nil {
-		log.Printf("检查更新失败: 更新器不可用")
+		selfupdate.ReportUnavailable("更新器不可用")
 		return
 	}
-	if err := selfupdate.CheckNow(app.Context(), app.Updater); err != nil {
+	if err := selfupdate.UpdateNow(app.Context(), app.Updater); err != nil {
 		log.Printf("检查更新失败: %v", err)
 	}
 }
 
-// showUpdateUnavailable 在自动更新不可用时给出可读原因（例如开发构建、网络受限）。
-func showUpdateUnavailable(app *application.App, initErr error) {
-	reason := "当前构建未启用自动更新。"
-	if initErr != nil {
-		reason = "自动更新不可用：" + initErr.Error()
+// updateUnavailableReason 把自动更新不可用的原因整理成一句可读文案。
+func updateUnavailableReason(initErr error) string {
+	if initErr == nil {
+		return "当前构建未启用自动更新，可手动到 GitHub Releases 下载最新版本。"
 	}
-	app.Dialog.Error().SetTitle("检查更新").SetMessage(reason + "\n\n可手动到 GitHub Releases 下载最新版本。").Show()
+	return "自动更新不可用：" + initErr.Error() + "。可手动到 GitHub Releases 下载最新版本。"
 }

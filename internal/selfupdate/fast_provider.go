@@ -44,6 +44,16 @@ func (p *fastProvider) Check(ctx context.Context, req updater.CheckRequest) (*up
 	return rel, err
 }
 
+// Download forwards to the wrapped provider while mirroring its progress
+// callback into the update panel. The updater's own progress tracking only
+// reaches the event bus as a framework event; the panel needs the same numbers
+// on the selfupdate status channel, so they are tapped here.
 func (p *fastProvider) Download(ctx context.Context, r *updater.Release, dst io.Writer, onProgress func(written, total int64)) error {
-	return p.inner.Download(ctx, r, dst, onProgress)
+	if onProgress == nil {
+		onProgress = func(int64, int64) {}
+	}
+	return p.inner.Download(ctx, r, dst, func(written, total int64) {
+		onProgress(written, total)
+		notifyDownloadProgress(written, total)
+	})
 }

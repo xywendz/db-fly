@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { useWorkspace, type Tab, type TabType } from "@/stores/workspace";
 import * as api from "@/api/client";
 import { onEvent, onShowAbout, onShowSettings, runtimeMode } from "@/runtime";
@@ -36,8 +36,10 @@ import HistoryPanel from "./components/HistoryPanel.vue";
 import FavoritesPanel from "./components/FavoritesPanel.vue";
 import SettingsDialog from "./components/SettingsDialog.vue";
 import AboutContent from "./components/AboutContent.vue";
+import { useUpdate } from "@/stores/update";
 
 const store = useWorkspace();
+const update = useUpdate();
 
 const connDialog = ref<{ open: boolean; editing: ConnectionConfig | null; group: string }>({
   open: false,
@@ -178,6 +180,12 @@ function onKey(e: KeyboardEvent) {
 const offShowAbout = onShowAbout(() => void showAbout());
 // 托盘右键「设置」→ 后端唤起窗口并发事件 → 打开同一个设置弹窗。
 const offShowSettings = onShowSettings(() => { settingsOpen.value = true; });
+// 托盘右键「检查更新」→ 后端唤起窗口并发请求 → 打开设置页「更新」分组。
+// 进度只在该分组（及关于弹窗）内显示，主窗口不再有全局进度条。
+watch(
+  () => update.requestSeq,
+  (seq) => { if (seq > 0) settingsOpen.value = true; },
+);
 
 // 同步保持静默：状态事件只更新指示，远端数据真正落地时才刷新界面。
 // 触发时机由后端决定（启动时检查一次 + 本地同步数据改动时），前端不再因窗口聚焦发请求。
@@ -185,6 +193,8 @@ const syncOffs: (() => void)[] = [];
 
 onMounted(() => {
   window.addEventListener("keydown", onKey);
+  // 更新状态由全局 store 维护：面板只在弹窗内渲染，流程本身仍在后端继续。
+  update.listen();
   syncOffs.push(onEvent<SyncEvent>("sync:state", (event) => { syncStatus.value = event; }));
   syncOffs.push(onEvent<SyncAppliedEvent>("sync:applied", () => {
     // 同步只影响连接配置与收藏；已持久化的库表元数据保持不变，避免无端消失。

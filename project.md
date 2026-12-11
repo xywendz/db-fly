@@ -502,7 +502,7 @@ Windows 安装包由 `build/windows/installer.nsi` 定义，`build/installer.ps1
 
 GUI 主窗口的 `WindowClosing` hook 会取消关闭并调用 `window.Hide()`，因此点击标题栏关闭按钮只隐藏到系统托盘；托盘图标左键显示/隐藏窗口，右键菜单提供“显示窗口 / 隐藏窗口 / 检查更新 / 设置 / 关于 db-fly / 退出 db-fly”。只有托盘菜单调用 `wailsApp.Quit()` 才会真正结束进程。
 
-「检查更新」直接调用 `selfupdate.CheckNow`（与前端「关于 → 检查更新」及设置页「更新」分组同一流程），由 Wails 内置更新窗口展示结果；`selfupdate.Init` 失败时改用系统对话框说明原因（`-H windowsgui` 无控制台，日志不可见）。托盘「设置」/「关于 db-fly」先 `window.Show().Focus()` 再分别发 `db-fly:settings` / `db-fly:about` 事件，由前端打开与工具栏入口同一个设置/关于弹窗（`runtime/gui.ts` 的 `onShowSettings` / `onShowAbout`）。关于弹窗与设置页「关于 / 更新」分组共用 `frontend/src/components/AboutContent.vue`，避免多套内容各自漂移。
+「检查更新」直接调用 `selfupdate.UpdateNow`（与前端「关于 → 检查更新」及设置页「更新」分组同一流程）。更新**不打开独立窗口**：`selfupdate.Init` 把 updater 配置成 `updater.WindowNone`，检查 / 下载 / 校验 / 安装 / 重启的每个阶段都以 `db-fly:update:status` 事件推送到前端，由 `frontend/src/stores/update.ts` + `components/UpdatePanel.vue` 在**设置页「更新」分组和关于弹窗内**渲染进度条（主窗口不再显示全局进度条）。流程跑在后端 goroutine 中，关闭设置页或关于弹窗都不会中断下载；下载并校验完成后自动 `Restart`——helper 进程在本进程退出后覆盖 exe 并重新拉起新版本，全程无需用户点「重启并应用」。后台轮询（启动后 10s + 每 6h）只上报「发现新版本」，绝不自动下载或重启，避免打断正在进行的查询。`selfupdate.Init` 失败时用同一条状态通道（`ReportUnavailable`）说明原因（`-H windowsgui` 无控制台，日志不可见）。托盘「设置」/「关于 db-fly」先 `window.Show().Focus()` 再分别发 `db-fly:settings` / `db-fly:about` 事件，由前端打开与工具栏入口同一个设置/关于弹窗（`runtime/gui.ts` 的 `onShowSettings` / `onShowAbout`）；托盘「检查更新」先唤起窗口再发 `db-fly:update:request`（`onUpdateRequest`），由前端打开设置页并切到「更新」分组后发起检查（store 的 `requestSeq` 同时驱动 App 打开设置页与 SettingsDialog 切换分组）。关于弹窗与设置页「关于 / 更新」分组共用 `frontend/src/components/AboutContent.vue`，避免多套内容各自漂移。
 
 脚本显式设置 `CGO_ENABLED=0`、不需要 gcc，并在构建后用 `go version -m` 校验产物确实链入了 wails3 入口（而不是打印提示就退出的 stub）；不满足时删除产物并报错。
 

@@ -82,9 +82,6 @@ function newQuery() {
     <button class="btn btn-icon" title="设置：字体 / 主题 / 分页大小" @click="emit('settings')">
       <Icon name="settings" :size="16" />
     </button>
-    <button class="btn btn-icon" title="关于 db-fly" @click="emit('about')">
-      <Icon name="info" :size="16" />
-    </button>
   </div>
 </template>
 

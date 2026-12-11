@@ -12,6 +12,7 @@ export const raw: RawBridge = wailsRaw;
 const checkUpdatesEvent = "db-fly:check-updates";
 const aboutEvent = "db-fly:about";
 const settingsEvent = "db-fly:settings";
+const updateRequestEvent = "db-fly:update:request";
 
 /** 请求后端打开 Wails 内置更新窗口并重新检查 GitHub Release。 */
 export async function checkForUpdates(): Promise<void> {
@@ -29,6 +30,14 @@ export function onShowAbout(handler: () => void): () => void {
 /** 订阅后端发来的「设置」请求（系统托盘右键菜单「设置」触发）。 */
 export function onShowSettings(handler: () => void): () => void {
   return Events.On(settingsEvent, () => handler());
+}
+
+/**
+ * 订阅后端发来的「检查更新」请求（系统托盘右键菜单触发）。后端会先唤起
+ * 主窗口再发事件，前端收到后展开底部更新面板并发起检查。
+ */
+export function onUpdateRequest(handler: () => void): () => void {
+  return Events.On(updateRequestEvent, () => handler());
 }
 
 /** 订阅后端事件（Wails 事件总线）；返回取消订阅函数。 */

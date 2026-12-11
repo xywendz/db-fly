@@ -16,12 +16,14 @@ import type { AppInfo, LoginSession, SyncStatus } from "@/types/domain";
 import Modal from "./ui/Modal.vue";
 import Icon from "./ui/Icon.vue";
 import AboutContent from "./AboutContent.vue";
+import { useUpdate } from "@/stores/update";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
 
 const settings = useSettings();
 const ws = useWorkspace();
+const update = useUpdate();
 const draft = ref<UISettings>({ ...settings.state });
 // 设置分组切换仅影响可见性，草稿与同步状态常驻组件，不会因切换而丢失。
 type SettingsTab = "appearance" | "sync" | "data" | "update" | "about";
@@ -63,6 +65,12 @@ const dirtyTabs = computed(() => {
 watch(activeTab, () => {
   if (contentEl.value) contentEl.value.scrollTop = 0;
 });
+// 托盘「检查更新」→ 后端唤起窗口 → App 打开设置页 → 这里切到「更新」分组。
+// 用递增计数而不是布尔值：重复点击托盘也能重新切回来。
+watch(
+  () => update.requestSeq,
+  (seq) => { if (seq > 0) activeTab.value = "update"; },
+);
 function revert() {
   if (!baseline.value) return;
   try {
@@ -622,7 +630,7 @@ function save() {
         <section v-show="activeTab === 'update'" class="pane">
           <header class="pane__head">
             <h3>更新</h3>
-            <p>检查 GitHub Release 上的新版本；发现更新后由更新窗口显示进度与结果。</p>
+            <p>检查 GitHub Release 上的新版本；进度就地显示在下方，不弹出新窗口。下载校验完成后自动替换程序并重启，关闭本页不会中断。</p>
           </header>
           <AboutContent :info="appInfo" :error="infoError" :show-hero="false" :show-info="false" :show-update="true" />
         </section>

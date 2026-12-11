@@ -1,6 +1,7 @@
-// Package selfupdate wires the Wails v3 built-in updater to the project's
-// GitHub Releases. It only configures the updater; Wails owns download, digest
-// verification, binary swap and restart.
+// Package selfupdate wires the Wails v3 updater to the project's GitHub
+// Releases. It only configures the updater; Wails owns download, digest
+// verification, binary swap and restart. The UI is driven entirely by events
+// (see flow.go) so no separate updater window is ever opened.
 package selfupdate
 
 import (
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/updater"
@@ -47,10 +47,9 @@ const (
 // into build metadata so such builds compare equal to their base tag.
 var gitDescribe = regexp.MustCompile(`^([vV]?\d+\.\d+\.\d+)-(\d+)-(g[0-9a-fA-F]+)$`)
 
-var (
-	checkMu        sync.Mutex
-	currentVersion string
-)
+// currentVersion 是本次运行的可执行文件版本（已规范化），用于更新面板
+// 展示「当前版本 → 新版本」。
+var currentVersion string
 
 // Init configures app.Updater once. An error means automatic updates are
 // unavailable for this session; the application itself still starts normally.
@@ -84,20 +83,22 @@ func Init(u *updater.Updater, version string) error {
 		CurrentVersion:     currentVersion,
 		Providers:          []updater.Provider{newFastProvider(provider, transport)},
 		HelperReadyTimeout: helperTimeout,
-		Window:             builtinWindow(),
+		// 不使用 Wails 的内置更新窗口：进度统一由主窗口底部面板展示。
+		// 注意零值（nil）会回落到内置窗口，必须显式指定 WindowNone。
+		Window: updater.WindowNone,
 	})
 }
 
 // StartBackgroundChecks checks shortly after startup and then every
-// checkInterval. Background checks stay silent unless an update is actually
-// available, so "already up to date" never opens a window.
+// checkInterval. Background checks only report that a newer release exists;
+// they never download or restart on their own.
 func StartBackgroundChecks(ctx context.Context, u *updater.Updater) {
 	go func() {
 		timer := time.NewTimer(initialDelay)
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			if err := check(ctx, u, false); err != nil {
+			if err := checkQuiet(ctx, u); err != nil {
 				log.Printf("自动检查更新失败: %v", err)
 			}
 		case <-ctx.Done():
@@ -109,7 +110,7 @@ func StartBackgroundChecks(ctx context.Context, u *updater.Updater) {
 		for {
 			select {
 			case <-ticker.C:
-				if err := check(ctx, u, false); err != nil {
+				if err := checkQuiet(ctx, u); err != nil {
 					log.Printf("自动检查更新失败: %v", err)
 				}
 			case <-ctx.Done():
@@ -117,44 +118,6 @@ func StartBackgroundChecks(ctx context.Context, u *updater.Updater) {
 			}
 		}
 	}()
-}
-
-// CheckNow runs a user-visible check and always shows the updater window,
-// including the "already up to date" result. Concurrent requests collapse
-// into one flow.
-func CheckNow(ctx context.Context, u *updater.Updater) error {
-	return check(ctx, u, true)
-}
-
-func check(ctx context.Context, u *updater.Updater, alwaysShow bool) error {
-	if u == nil {
-		return fmt.Errorf("selfupdate: updater is nil")
-	}
-	if !checkMu.TryLock() {
-		return nil
-	}
-	defer checkMu.Unlock()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
-	defer cancel()
-
-	if !alwaysShow {
-		// 快路径已下沉到 fastProvider.Check：后台与手动检查统一先走 302
-		// 探测，已是最新时直接返回，不再调用 api.github.com。
-		release, err := u.Check(checkCtx)
-		if err != nil {
-			return fmt.Errorf("selfupdate: check failed: %w", err)
-		}
-		if release == nil {
-			return nil
-		}
-	}
-	if err := u.CheckAndInstall(checkCtx); err != nil {
-		return fmt.Errorf("selfupdate: show update failed: %w", err)
-	}
-	return nil
 }
 
 func normalizeVersion(version string) string {

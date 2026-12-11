@@ -107,6 +107,11 @@ export function onShowSettings(_handler: () => void): () => void {
   return () => undefined;
 }
 
+/** Web 模式没有托盘，也不存在应用内更新流程。 */
+export function onUpdateRequest(_handler: () => void): () => void {
+  return () => undefined;
+}
+
 export async function pickImportFile(): Promise<PickedFile | null> {
   const file = await selectFile();
   if (!file) return null;
