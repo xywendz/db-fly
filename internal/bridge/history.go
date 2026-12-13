@@ -77,11 +77,13 @@ func (b *Bridge) Info() (AppInfo, error) {
 		kinds = append(kinds, string(k))
 	}
 	return AppInfo{
-		Name:        "db-fly",
-		Version:     b.version,
-		DataDir:     b.dataDir,
-		SecretsName: b.secretsName,
-		Kinds:       kinds,
-		Repository:  selfupdate.Repository,
+		Name:              "db-fly",
+		Version:           b.version,
+		DataDir:            b.dataDir,
+		DefaultSQLitePath:  b.app.DefaultSQLitePath(),
+		DefaultDownloadDir: b.app.DefaultDownloadPath(),
+		SecretsName:        b.secretsName,
+		Kinds:             kinds,
+		Repository:        selfupdate.Repository,
 	}, nil
 }

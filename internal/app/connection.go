@@ -3,15 +3,47 @@ package app
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/adrg/xdg"
 	"github.com/xywendz/db-fly/internal/domain"
 	"github.com/xywendz/db-fly/internal/platform/audit"
 	"github.com/xywendz/db-fly/internal/platform/config"
 	"github.com/xywendz/db-fly/internal/platform/credential"
 	"github.com/xywendz/db-fly/internal/provider"
 )
+
+// DefaultSQLitePath 返回 SQLite 留空文件路径时使用的默认库：用户数据目录下的 default.db。
+// 配置目录由命令行 --data-dir 指定时，默认库也落在同一目录，便于整体备份与清理。
+func (a *App) DefaultSQLitePath() string {
+	dir := filepath.Dir(a.Config.Path())
+	return filepath.Join(dir, "default.db")
+}
+
+// DefaultDownloadPath 返回平台识别出的用户下载目录，作为导出目录的默认值。
+// Windows 走 Known Folder（跟随“下载”文件夹被重定向的情况），macOS/Linux 尊重 XDG_DOWNLOAD_DIR。
+func (a *App) DefaultDownloadPath() string {
+	return xdg.UserDirs.Download
+}
+
+// resolveSQLiteHost 把 SQLite 的空路径解析为数据目录下的默认库文件。
+// 只在会话建立时解析、不回写连接配置，因此跨设备同步不会把本机绝对路径带过去。
+func (a *App) resolveSQLiteHost(c domain.ConnectionConfig) domain.ConnectionConfig {
+	if c.Kind != domain.KindSQLite {
+		return c
+	}
+	path := strings.TrimSpace(c.Params["file"])
+	if path == "" {
+		path = strings.TrimSpace(c.Host)
+	}
+	if path != "" {
+		return c
+	}
+	c.Host = a.DefaultSQLitePath()
+	return c
+}
 
 // ListConnections 返回全部连接定义（不含密码）。
 func (a *App) ListConnections() ([]domain.ConnectionConfig, error) {
@@ -140,6 +172,7 @@ func (a *App) TestConnection(ctx context.Context, c domain.ConnectionConfig, pas
 	if err := ValidateConnection(c); err != nil {
 		return domain.ServerInfo{}, err
 	}
+	c = a.resolveSQLiteHost(c)
 	c.Password = password
 	openCtx, cancel := context.WithTimeout(ctx, c.EffectiveTimeout())
 	defer cancel()

@@ -25,14 +25,24 @@ const defaultImportBatchSize = 200
 
 // ImportOptions 控制导入解析与回写方式。DryRun 只生成预览，绝不写库。
 type ImportOptions struct {
-	Format      string // auto / sql / csv / tsv / xlsx / json
-	Sheet       string // xlsx 工作表名，留空取第一个
-	HasHeader   bool   // 表格文件首行是否为列名
-	BatchSize   int
-	Transaction bool
-	DryRun      bool
-	JobID       string             // 一次导入的唯一标识，用于前端过滤事件
-	OnProgress  ImportProgressFunc // 仅 SQL 脚本导入使用；nil 表示不需要上报
+	Format          string // auto / sql / csv / tsv / xlsx / json
+	Sheet           string // xlsx 工作表名，留空取第一个
+	HasHeader       bool   // 表格文件首行是否为列名
+	BatchSize       int
+	Transaction     bool
+	DryRun          bool
+	AutoCreateTable bool               // 结构化导入时按文件列自动建表（目标表不存在才建）
+	Text            string             // 粘贴文本内容；非空时优先于 Path，仅支持 sql/json
+	JobID           string             // 一次导入的唯一标识，用于前端过滤事件
+	OnProgress      ImportProgressFunc // 仅 SQL 脚本导入使用；nil 表示不需要上报
+}
+
+// importSourceLabel 给进度事件与历史记录一个可读的来源名称。
+func importSourceLabel(path, text string) string {
+	if strings.TrimSpace(text) != "" {
+		return "粘贴文本"
+	}
+	return filepath.Base(path)
 }
 
 // ImportProgressStage 描述一次导入进度事件的阶段。
@@ -81,12 +91,21 @@ type ImportOutcome struct {
 // SQL 走逐条语句执行；CSV/TSV/XLSX/JSON 统一转成 EditInsert 结构化变更，
 // 再由各数据库模块生成参数化写入语句或文档命令，避免通用层拼接方言。
 func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef, path string, opts ImportOptions) (ImportOutcome, error) {
-	if strings.TrimSpace(path) == "" {
-		return ImportOutcome{}, domain.NewError(domain.CodeValidation, "import", "未指定导入文件")
+	hasText := strings.TrimSpace(opts.Text) != ""
+	if strings.TrimSpace(path) == "" && !hasText {
+		return ImportOutcome{}, domain.NewError(domain.CodeValidation, "import", "未指定导入文件或粘贴文本")
+	}
+	if hasText && opts.Format == "" {
+		// 粘贴文本没有文件扩展名可推断，调用方必须显式给出 sql / json。
+		opts.Format = "sql"
 	}
 	format, err := detectImportFormat(path, opts.Format)
 	if err != nil {
 		return ImportOutcome{}, err
+	}
+	if hasText && format != "sql" && format != "json" {
+		return ImportOutcome{}, domain.NewError(domain.CodeValidation, "import",
+			"粘贴文本仅支持 SQL 与 JSON 格式，当前为 %q", format)
 	}
 	c, err := a.cfgOf(conn)
 	if err != nil {
@@ -102,11 +121,21 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 		return ImportOutcome{}, domain.NewError(domain.CodeValidation, "import",
 			"数据文件导入需要 --table 指定目标表/集合")
 	}
-	_, rows, err := a.readTabular(ctx, conn, ref, path, format, opts)
+	columns, rows, err := a.readTabular(ctx, conn, ref, path, format, opts)
 	if err != nil {
 		return ImportOutcome{}, err
 	}
-	if c.Kind == domain.KindMySQL {
+	// 自动建表：目标表不存在时按文件列推断类型建表；dry-run 只生成预览，不执行 DDL。
+	var createPreview []string
+	tableExists := true
+	if opts.AutoCreateTable {
+		createPreview, tableExists, err = a.maybeCreateImportTable(ctx, conn, ref, c, columns, rows, opts.DryRun)
+		if err != nil {
+			return ImportOutcome{}, err
+		}
+	}
+	// BIT 归一化依赖表结构；dry-run 且目标表尚未建立时跳过（此时本来也不会写库）。
+	if c.Kind == domain.KindMySQL && tableExists {
 		if err := a.normalizeMySQLBITValues(ctx, conn, ref, rows); err != nil {
 			return ImportOutcome{}, err
 		}
@@ -114,7 +143,13 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 	// JSON/NDJSON 额外保留原始文档文本，供文档型数据库（如 Elasticsearch）无损回写。
 	var rawDocs []string
 	if format == "json" {
-		if rawDocs, err = readRawJSONDocuments(path); err != nil {
+		if hasText {
+			_, raw, perr := parseJSONDocumentsData([]byte(opts.Text))
+			if perr != nil {
+				return ImportOutcome{}, perr
+			}
+			rawDocs = raw
+		} else if rawDocs, err = readRawJSONDocuments(path); err != nil {
 			return ImportOutcome{}, err
 		}
 		if len(rawDocs) != len(rows) {
@@ -141,7 +176,7 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 		if err != nil {
 			return out, err
 		}
-		out.Preview = previews
+		out.Preview = append(createPreview, previews...)
 		return out, nil
 	}
 
@@ -159,12 +194,12 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 			executed = append(executed, res.Statements...)
 			if err != nil {
 				wrapped := fmt.Errorf("导入失败（已整体回滚）: %w", err)
-				a.logImport(conn, ref, path, out, executed, wrapped)
+				a.logImport(conn, ref, importSourceLabel(path, opts.Text), out, executed, wrapped)
 				return out, wrapped
 			}
 			out.Result.Applied = res.Applied
 			out.Result.Statements = trimStrings(res.Statements, 20)
-			a.logImport(conn, ref, path, out, executed, nil)
+			a.logImport(conn, ref, importSourceLabel(path, opts.Text), out, executed, nil)
 			return out, nil
 		}
 	}
@@ -178,7 +213,7 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 		executed = append(executed, res.Statements...)
 		if err != nil {
 			wrapped := fmt.Errorf("第 %d~%d 行导入失败: %w", start+1, end, err)
-			a.logImport(conn, ref, path, out, executed, wrapped)
+			a.logImport(conn, ref, importSourceLabel(path, opts.Text), out, executed, wrapped)
 			return out, wrapped
 		}
 		out.Result.Applied += res.Applied
@@ -188,16 +223,22 @@ func (a *App) ImportFile(ctx context.Context, conn string, ref domain.ObjectRef,
 				res.Statements[:minInt(room, len(res.Statements))]...)
 		}
 	}
-	a.logImport(conn, ref, path, out, executed, nil)
+	a.logImport(conn, ref, importSourceLabel(path, opts.Text), out, executed, nil)
 	return out, nil
 }
 
 func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, path string, opts ImportOptions) (ImportOutcome, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ImportOutcome{}, domain.WrapError(domain.CodeValidation, "import", err, "读取 SQL 文件失败")
+	var content string
+	if strings.TrimSpace(opts.Text) != "" {
+		content = opts.Text
+	} else {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return ImportOutcome{}, domain.WrapError(domain.CodeValidation, "import", err, "读取 SQL 文件失败")
+		}
+		content = string(b)
 	}
-	statements := SplitStatements(string(b))
+	statements := SplitStatements(content)
 	out := ImportOutcome{Format: "sql", Statements: len(statements)}
 	if len(statements) == 0 {
 		return out, domain.NewError(domain.CodeValidation, "import", "SQL 文件中没有可执行语句")
@@ -228,7 +269,7 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 		return ImportOutcome{}, err
 	}
 	executed := make([]string, 0, len(statements))
-	file := filepath.Base(path)
+	file := importSourceLabel(path, opts.Text)
 	report := func(stage ImportProgressStage, index, applied int, stmt string, importErr error) {
 		if opts.OnProgress == nil {
 			return
@@ -271,13 +312,13 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 			}
 			wrapped := fmt.Errorf("第 %d 条语句执行失败（已整体回滚）: %w", failed, err)
 			report(ImportProgressFailed, failed, 0, statementAt(statements, failed), wrapped)
-			a.logImport(conn, ref, path, out, executed, wrapped)
+			a.logImport(conn, ref, importSourceLabel(path, opts.Text), out, executed, wrapped)
 			return out, wrapped
 		}
 		out.Result.Applied = res.Applied
 		out.Result.Statements = trimStrings(res.Statements, 20)
 		report(ImportProgressSucceeded, len(statements), res.Applied, "", nil)
-		a.logImport(conn, ref, path, out, executed, nil)
+		a.logImport(conn, ref, importSourceLabel(path, opts.Text), out, executed, nil)
 		return out, nil
 	}
 
@@ -290,7 +331,7 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 		if err != nil {
 			wrapped := fmt.Errorf("第 %d 条语句执行失败: %w", i+1, err)
 			report(ImportProgressFailed, i+1, out.Result.Applied, stmt, wrapped)
-			a.logImport(conn, ref, path, out, executed, wrapped)
+			a.logImport(conn, ref, importSourceLabel(path, opts.Text), out, executed, wrapped)
 			return out, wrapped
 		}
 		out.Result.Applied++
@@ -299,7 +340,7 @@ func (a *App) importSQL(ctx context.Context, conn string, ref domain.ObjectRef, 
 		}
 	}
 	report(ImportProgressSucceeded, len(statements), out.Result.Applied, "", nil)
-	a.logImport(conn, ref, path, out, executed, nil)
+	a.logImport(conn, ref, importSourceLabel(path, opts.Text), out, executed, nil)
 	return out, nil
 }
 
@@ -313,14 +354,14 @@ func statementAt(statements []string, index int) string {
 
 // logImport 记录导入的审计与历史。历史里保存实际执行的语句文本（按上限裁剪），
 // 而不是一句「导入 xxx.csv」的描述，保证导入操作同样可以回看与重放。
-func (a *App) logImport(conn string, ref domain.ObjectRef, path string, out ImportOutcome, statements []string, importErr error) {
+func (a *App) logImport(conn string, ref domain.ObjectRef, source string, out ImportOutcome, statements []string, importErr error) {
 	c, err := a.cfgOf(conn)
 	if err != nil {
 		return
 	}
 	a.Audit.Log(audit.Entry{
 		Connection: c.Name, Kind: string(c.Kind), Action: "import",
-		Statement: path + " (" + out.Format + ")", Rows: int64(out.Result.Applied),
+		Statement: source + " (" + out.Format + ")", Rows: int64(out.Result.Applied),
 		OK: importErr == nil, Error: errorText(importErr),
 	})
 	if len(statements) == 0 {
@@ -331,7 +372,7 @@ func (a *App) logImport(conn string, ref domain.ObjectRef, path string, out Impo
 	// SQL 脚本本身可能已带注释，直接使用原文。
 	if text != "" && out.Format != "sql" {
 		text = fmt.Sprintf("-- 导入 %s → %s（%s，%d 行）\n%s",
-			filepath.Base(path), ref.String(), out.Format, out.Result.Applied, text)
+			source, ref.String(), out.Format, out.Result.Applied, text)
 	}
 	a.recordHistory(config.QueryHistoryEntry{
 		Connection: c.Name, Kind: string(c.Kind), Action: "import",
@@ -368,8 +409,100 @@ func detectImportFormat(path, format string) (string, error) {
 	}
 }
 
+// maybeCreateImportTable 在自动建表开启且目标对象不存在时，按文件列生成并执行建表脚本。
+// 返回 (建表语句预览, 目标对象是否已存在, error)；dry-run 只返回预览，不执行 DDL。
+func (a *App) maybeCreateImportTable(ctx context.Context, conn string, ref domain.ObjectRef, c domain.ConnectionConfig,
+	columns []string, rows []map[string]*string, dryRun bool,
+) ([]string, bool, error) {
+	s, err := a.Session(ctx, conn)
+	if err != nil {
+		return nil, false, err
+	}
+	if !c.Kind.IsRelational() {
+		return nil, false, domain.NewError(domain.CodeUnsupported, "import",
+			"%s 不支持按列自动建表，请先在目标库创建好对象", c.Kind)
+	}
+	if !s.Capabilities().Has(domain.CapCreateTable) {
+		return nil, false, domain.NewError(domain.CodeUnsupported, "import",
+			"当前连接未声明建表能力，无法自动建表")
+	}
+	if _, err := s.Metadata().Describe(ctx, ref); err == nil {
+		// 对象已存在：不覆盖结构，直接导入。
+		return nil, true, nil
+	}
+	if c.ReadOnly {
+		return nil, false, domain.NewError(domain.CodeReadOnly, "import", "只读连接禁止自动建表")
+	}
+	def := domain.TableDefinition{Ref: ref, Columns: inferImportColumns(columns, rows), IfNotExists: true}
+	script, err := s.Schema().CreateTableScript(ctx, def)
+	if err != nil {
+		return nil, false, domain.WrapError(domain.CodeValidation, "import", err, "根据文件列生成建表脚本失败")
+	}
+	if dryRun {
+		return script.Statements, false, nil
+	}
+	if _, err := a.ApplyScript(ctx, conn, script); err != nil {
+		return nil, false, domain.WrapError(domain.CodeConnection, "import", err, "自动建表失败")
+	}
+	return script.Statements, false, nil
+}
+
+// inferImportColumns 根据列名与样本行推断列类型。样本里只要出现非数值就归为文本，
+// 数值列优先整数、其次小数；无法判断的列一律 VARCHAR(255)，保证默认值对所有方言可用。
+func inferImportColumns(columns []string, rows []map[string]*string) []domain.ColumnSpec {
+	out := make([]domain.ColumnSpec, 0, len(columns))
+	for _, name := range columns {
+		typ := inferImportColumnType(name, rows)
+		out = append(out, domain.ColumnSpec{Name: name, Type: typ, Nullable: true})
+	}
+	return out
+}
+
+func inferImportColumnType(name string, rows []map[string]*string) string {
+	const sampleLimit = 200
+	ints, decimals := true, true
+	seen := false
+	for i, row := range rows {
+		if i >= sampleLimit {
+			break
+		}
+		vp := row[name]
+		if vp == nil || strings.TrimSpace(*vp) == "" {
+			continue
+		}
+		seen = true
+		text := strings.TrimSpace(*vp)
+		if _, err := strconv.ParseInt(text, 10, 64); err != nil {
+			ints = false
+			if _, err := strconv.ParseFloat(text, 64); err != nil {
+				decimals = false
+			}
+		}
+		if !ints && !decimals {
+			return "VARCHAR(255)"
+		}
+	}
+	if !seen {
+		return "VARCHAR(255)"
+	}
+	if ints {
+		return "INTEGER"
+	}
+	if decimals {
+		return "DECIMAL(18, 4)"
+	}
+	return "VARCHAR(255)"
+}
+
 func (a *App) readTabular(ctx context.Context, conn string, ref domain.ObjectRef, path, format string, opts ImportOptions) ([]string, []map[string]*string, error) {
 	if format == "json" {
+		if strings.TrimSpace(opts.Text) != "" {
+			documents, _, err := parseJSONDocumentsData([]byte(opts.Text))
+			if err != nil {
+				return nil, nil, err
+			}
+			return documentsToRows(documents)
+		}
 		return readJSONRecords(path)
 	}
 	var records [][]string
@@ -555,6 +688,11 @@ func parseJSONDocuments(path string) ([]map[string]any, []string, error) {
 	if err != nil {
 		return nil, nil, domain.WrapError(domain.CodeValidation, "import", err, "读取 JSON 文件失败")
 	}
+	return parseJSONDocumentsData(b)
+}
+
+// parseJSONDocumentsData 是 parseJSONDocuments 的内容版，供粘贴文本复用同一套解析逻辑。
+func parseJSONDocumentsData(b []byte) ([]map[string]any, []string, error) {
 	data := bytes.TrimSpace(b)
 	if len(data) == 0 {
 		return nil, nil, domain.NewError(domain.CodeValidation, "import", "JSON 文件为空")

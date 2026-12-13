@@ -15,14 +15,16 @@ func (b *Bridge) ImportFile(req ImportRequest) (ImportOutcomeDTO, error) {
 		}
 	}
 	out, err := b.app.ImportFile(b.ctx(), req.Conn, req.Ref, req.Path, app.ImportOptions{
-		Format:      req.Format,
-		Sheet:       req.Sheet,
-		HasHeader:   req.HasHeader,
-		BatchSize:   req.BatchSize,
-		Transaction: req.Transaction,
-		DryRun:      req.DryRun,
-		JobID:       req.JobID,
-		OnProgress:  onProgress,
+		Format:          req.Format,
+		Sheet:           req.Sheet,
+		HasHeader:       req.HasHeader,
+		BatchSize:       req.BatchSize,
+		Transaction:     req.Transaction,
+		DryRun:          req.DryRun,
+		AutoCreateTable: req.AutoCreateTable,
+		Text:            req.Text,
+		JobID:           req.JobID,
+		OnProgress:      onProgress,
 	})
 	if err != nil {
 		return ImportOutcomeDTO{}, err

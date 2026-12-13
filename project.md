@@ -87,7 +87,7 @@ db-fly 是一个**模块化、多数据库、跨平台**的数据库客户端：
 - 结果集单元格行编辑：更新 / 删除 / 复制插入；键列自动推断（主键 → 唯一索引 → `_id`），也允许手动指定。
 - 关系型表数据页支持**原单元格内联编辑**：`editableCell` 模板接管单元格单击，在网格内直接展开输入框（回车或切换单元格即暂存）；底部记录操作条提供 `+ 新增记录 / − 删除记录 / ✕ 取消编辑 / 提交 / 回退`，新增记录以空白虚拟行追加在网格末尾并同样逐格内联填写。提交时把「单元格修改 + 删除标记 + 新增行」合并为一次 `EditRequest`（先预览参数化语句再确认回写），回退丢弃全部未提交改动。
 - 回写由各模块生成参数化 SQL（MySQL `?`、SQL Server `@pN`）或 Mongo 文档命令；支持可选事务。
-- 文件导入：SQL 脚本、CSV、TSV、Excel（`.xlsx`/`.xlsm`）、JSON 数组、NDJSON；结构化文件统一转成 `EditInsert` 结构化变更，支持 `--dry-run`、分批、事务。
+- 文件导入：SQL 脚本、CSV、TSV、Excel（`.xlsx`/`.xlsm`）、JSON 数组、NDJSON；结构化文件统一转成 `EditInsert` 结构化变更，支持 `--dry-run`、分批、事务。SQL / JSON 同时支持**粘贴文本**导入（文件来源为默认，粘贴文本仅 SQL / JSON）。CSV / JSON / TSV / XLSX 导入可勾选**自动建表**：目标表不存在时按采样行推断列类型（`INTEGER` / `DECIMAL(18,4)` / 其余默认 `VARCHAR(255)`）并生成建表脚本，dry-run 只预览、真正导入才执行；需连接声明 `CapCreateTable`，非关系型不支持。
 - **导入事务**：勾选事务后，SQL 脚本经可选端口 `domain.TxStatementRunner` 在**同一个事务**内顺序执行整篇脚本，结构化文件则把所有行合并为一次 `EditRequest`（`Transaction=true`），任一条语句/批次失败即整体回滚；模块未声明 `CapTransactions` 时退化为逐条（逐批）自动提交。MySQL 的 DDL 会隐式提交，界面已提示该限制。
 
 **辅助能力**
@@ -129,7 +129,9 @@ CLI / GUI → app.Execute / Explain / ExecStatement
 **导入（结构化文件）**
 
 ```
-文件解析（CSV / TSV / XLSX / JSON / NDJSON）→ 列名 + 行值
+文件（CSV / TSV / XLSX / JSON / NDJSON）或粘贴文本（SQL / JSON）
+      → 文件解析 / 文本解析 → 列名 + 行值
+      → 可选：目标表不存在时按采样行推断列 → Schema.CreateTableScript（dry-run 仅预览）
       → RowEdit{EditInsert} → EditRequest（分批）
       → DataEditor.Preview（dry-run）或 Apply → 参数化写入
 ```
@@ -275,6 +277,7 @@ db-fly/
 ### 2.4 会话与连接管理
 
 - `App.Session(ctx, nameOrID)` 以 `ConnectionConfig.ID` 为键缓存会话，双检锁避免重复建连；配置变更或删除连接时 `DropSession` 失效并关闭。
+- **SQLite 默认路径在 app 层解析**（`resolveSQLiteHost`）：路径（`params.file` 或 `Host`）留空时解析为数据目录下与 `config.json` 同级的持久文件 `default.db`（`DefaultSQLitePath()`），因此保存的连接配置不落地本机绝对路径、可跨机器 / 同步使用；显式 `:memory:` 或已填路径保持原样。此解析发生在 `Session` / `TestConnection`（`withPassword` 之后），provider 层直接调用若仍留空则退回隔离内存库（`buildDSN` 的兼容兜底）。GUI 连接对话框从 `Info().DefaultSQLitePath` 读取并展示该默认值。
 - 每个 `Session` 持有独立 `*sql.DB`（关系型）或 `*mongo.Client`（文档型），互不共享连接池。
 - `USE` / 数据库上下文绑定到独占的 `*sql.Conn`，并把该连接的生命周期绑定到结果集（`ResultSet.Close` 时归还），避免连接池导致的上下文串库。
 - 查询超时由 `context.WithTimeout` 施加；GUI 支持取消；结果集消费完或取消 context 后关闭。
@@ -301,7 +304,7 @@ db-fly/
 - 表结构页（Navicat 风格）：顶部两行工具条（对象级 + 随页签切换的上下文动作组）→ 概要行 → 页签条「字段 / 索引 / 外键 / 表选项 / 注释 / SQL 预览」→ 可拖动上下分割的字段网格与底部「字段属性」面板。字段网格按 `字段 / 类型 / 长度 / 小数位 / 非空 / 虚拟 / 键 / 注释` 八列展示（窄列固定列宽），`长度 / 小数位 / 无符号 / 补零` 由 `RawType` 派生纯展示；底部面板还原 Default / Auto Increment / Unsigned / Zerofill / 虚拟列 / 主键等只读控件。上下文按钮提供「添加字段 / 插入字段 / 修改字段类型 / 修改字段名称 / 删除字段」与「新增索引 / 删除索引」，每次生成单独一条 `SchemaChange`；另有表选项、重命名表、查看建表 SQL、新建表、删除表与「高级批量修改」，全部走脚本预览确认。网格与属性面板保持只读——项目所有 DDL 必须经过「结构化变更 → 脚本预览 → 确认执行」，不提供直接改网格后 Save 的路径。
 - 表数据页（参考 Navicat / DBeaver）：顶部操作条含常驻的「过滤 & 排序」折叠开关 → 可折叠条件卡片（过滤多行字段条件 + AND/OR、排序多行字段 + 升序/降序、实时条件预览）→ 列头带类型的数据网格（支持内联编辑与新增虚拟行）→ 底部记录操作条、分页条（`|< ◀ 第 N 页 ▶`）、等价 `SELECT ... LIMIT offset,size` 条件描述与 `Record x of N` 计数。折叠开关位于主工具条而非卡片内部，收起后仍可再次展开。文档型 / 键值型仍使用各自的条件输入，不显示结构化构建器与内联编辑。
 - **导出向导**（独立页签，来自主工具栏「导出向导」或对象/库右键「导出数据（向导）」「导出数据库（向导）」）：按步骤顺序执行 ① 选连接/数据库 → ② 选对象（整库或单表）→ ③ 选格式（SQL / CSV）→ ④ 选存储路径（单表保存为文件，整库保存为目录并按表分文件）→ ⑤ 执行导出。SQL 格式调用 `internal/platform/export.SQL` 生成 `INSERT` 语句，标识符引用按数据库类型（PostgreSQL 双引号 / SQL Server 方括号 / 其他反引号）区分，字符串按标准 SQL 转义；CSV 格式调用 `internal/platform/export.CSV`。
-- **导入文件**（主工具栏「导入文件」）：打开 Windows 文件选择框选取 SQL 文件，先做 `core.ImportFile(DryRun=true)` 预览语句条数，确认后 `DryRun=false` 真正执行；SQL 文件自带库/表信息，不要求先选中具体表。
+- **导入文件**（主工具栏「导入文件」）：分步向导。第 1 步选连接 / 库 / 表，第 2 步选来源（默认「选择文件」，SQL / JSON 可切到「粘贴文本」），支持 SQL / CSV / TSV / XLSX / JSON / NDJSON；第 3 步设格式选项（首行表头、分隔符、`--dry-run`、事务、**自动建表**）。SQL 自带库表信息可不选具体表；结构化文件转成 `EditInsert` 回写。执行前先 `ImportFile(DryRun=true)` 预览（含自动建表的建表语句），确认后 `DryRun=false` 真正执行，并逐条滚动显示「执行历史」。
 - **导入执行历史**：执行阶段以「执行历史」面板逐条滚动显示实际执行的 SQL——历史语句在最上面、最新一条追加在末尾，面板内滚动条自动停在最下面；每条带序号与状态（执行中 / 成功 / 失败 + 失败原因），失败时面板标记「已回滚」并高亮出错语句。数据源是 `import:progress` 事件（`app.ImportProgress` 的 `index/total/applied/sql/truncated/error`），单条 SQL 摘要上限 1000 字符，完整语句仍保留在导入历史中。
 
 ### 2.7 错误处理与审计
@@ -611,6 +614,8 @@ dbctl conn add --name dev --kind mysql --host 127.0.0.1 --user root
 dbctl conn add --name pg --kind postgresql --host 127.0.0.1 --user postgres --database appdb
 dbctl conn add --name ora --kind oracle --host 127.0.0.1 --user scott --params service=XEPDB1
 dbctl conn add --name lite --kind sqlite --host D:/data/app.db
+dbctl conn add --name lite-default --kind sqlite  # 省略 --host：使用数据目录下的默认库 default.db（持久）
+dbctl conn add --name mem --kind sqlite --host :memory:  # 显式 :memory: 才是内存库（各会话独立）
 dbctl conn add --name cache --kind redis --host 127.0.0.1 --database db0
 dbctl conn add --name prod --kind mysql --host 10.0.0.5 --group 生产环境   # --group 留空即未分组；省略则保留原分组
 dbctl conn list

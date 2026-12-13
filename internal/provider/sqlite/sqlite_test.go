@@ -9,6 +9,93 @@ import (
 	"github.com/xywendz/db-fly/internal/domain"
 )
 
+func TestBuildDSNMemoryByDefault(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  domain.ConnectionConfig
+		want string // DSN 中必须包含的子串
+	}{
+		{
+			name: "空 Host 与空 file 参数",
+			cfg:  domain.ConnectionConfig{Kind: domain.KindSQLite},
+			want: "mode=memory",
+		},
+		{
+			name: "Host 仅空白字符",
+			cfg:  domain.ConnectionConfig{Kind: domain.KindSQLite, Host: "   "},
+			want: "mode=memory",
+		},
+		{
+			name: "显式 :memory:",
+			cfg:  domain.ConnectionConfig{Kind: domain.KindSQLite, Host: ":memory:"},
+			want: "mode=memory",
+		},
+		{
+			name: "Host 与 file 参数均为空字符串",
+			cfg:  domain.ConnectionConfig{Kind: domain.KindSQLite, Params: map[string]string{"file": ""}},
+			want: "mode=memory",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn, err := buildDSN(tc.cfg)
+			if err != nil {
+				t.Fatalf("空路径应回退到内存库，不能报错: %v", err)
+			}
+			if !strings.Contains(dsn, tc.want) {
+				t.Fatalf("DSN %q 不含 %q", dsn, tc.want)
+			}
+			if !strings.Contains(dsn, "cache=shared") {
+				t.Fatalf("内存库应启用共享缓存，DSN=%q", dsn)
+			}
+		})
+	}
+}
+
+func TestBuildDSNFilePreserved(t *testing.T) {
+	dsn, err := buildDSN(domain.ConnectionConfig{
+		Kind: domain.KindSQLite, Host: "D:/data/app.db", Params: map[string]string{"file": "D:/data/other.db"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(dsn, "D:/data/other.db?") {
+		t.Fatalf("params.file 应优先于 Host，DSN=%q", dsn)
+	}
+	if strings.Contains(dsn, "mode=memory") {
+		t.Fatalf("有文件路径时不应使用内存库，DSN=%q", dsn)
+	}
+}
+
+func TestSQLiteMemorySessionsAreIsolated(t *testing.T) {
+	ctx := context.Background()
+	open := func() domain.Session {
+		t.Helper()
+		sess, err := providerImpl{}.Open(ctx, domain.ConnectionConfig{
+			Name: "mem", Kind: domain.KindSQLite, TimeoutSec: 15,
+		})
+		if err != nil {
+			t.Fatalf("打开内存库失败: %v", err)
+		}
+		t.Cleanup(func() { _ = sess.Close() })
+		return sess
+	}
+	a, b := open(), open()
+	if _, err := a.Query().Exec(ctx, `CREATE TABLE only_in_a (id INTEGER)`, "main"); err != nil {
+		t.Fatalf("在内存库 a 建表失败: %v", err)
+	}
+	if _, err := b.Metadata().Describe(ctx, domain.ObjectRef{Database: "main", Name: "only_in_a"}); err == nil {
+		t.Fatal("不同内存会话不应共享表与数据")
+	}
+	info, err := a.ServerInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Host != ":memory:" {
+		t.Fatalf("内存库的 ServerInfo.Host 应为 :memory:，实际 %q", info.Host)
+	}
+}
+
 func openTemp(t *testing.T) (domain.Session, domain.ObjectRef) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "client.db")

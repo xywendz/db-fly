@@ -158,6 +158,13 @@ func secureImportPath(v reflect.Value, uploadDir string) error {
 	if !ok || !v.CanSet() {
 		return errors.New("导入参数类型异常")
 	}
+	// 粘贴文本导入不需要文件；仅 SQL / JSON 允许走文本，格式校验由 app 层负责。
+	if strings.TrimSpace(req.Text) != "" {
+		if req.Format != "sql" && req.Format != "json" {
+			return errors.New("粘贴文本仅支持 SQL 与 JSON 格式")
+		}
+		return nil
+	}
 	if strings.TrimSpace(req.Path) == "" {
 		return errors.New("未指定导入文件，请先上传")
 	}

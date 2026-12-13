@@ -39,6 +39,17 @@ const error = ref("");
 const outcome = ref<QueryOutcome | null>(null);
 // 最近一次导出完成的结果；用于控制完成态横幅与按钮状态，避免重复点击导出。
 const exported = ref<{ name: string; detail: string } | null>(null);
+// 完成态下点「完成」：清空结果态并回到第一步（数据来源），不再提供重新导出。
+const pageBodyEl = ref<HTMLElement | null>(null);
+function finish() {
+  exported.value = null;
+  outcome.value = null;
+  dbContent.value = "";
+  redisContent.value = "";
+  error.value = "";
+  const el = pageBodyEl.value;
+  if (el) el.scrollTop = 0;
+}
 /** data = 仅数据；structure_data = 表结构 + 数据。 */
 const exportMode = ref<"data" | "structure_data">("data");
 const ddl = ref("");
@@ -48,8 +59,13 @@ const dropSql = ref("");
 const dbStructure = ref(true);
 const dbData = ref(true);
 const dbContent = ref("");
-// GUI 模式可指定导出目录；Web 模式继续走浏览器下载。
+// GUI 模式可指定导出目录；默认取用户下载目录，Web 模式继续走浏览器下载。
 const exportDir = ref("");
+if (runtimeMode === "gui") {
+  api.info().then((info) => {
+    if (info.default_download_dir && !exportDir.value) exportDir.value = info.default_download_dir;
+  }).catch(() => { /* 取不到时保持为空，走浏览器下载 */ });
+}
 
 // Redis 命令导出（按连接类型选语言）
 const redisContent = ref("");
@@ -514,7 +530,7 @@ async function copy() {
       <span class="grow">
         <strong>导出已完成</strong> · {{ exported.name }}（{{ exported.detail }}）{{ savedHint() }}。
       </span>
-      <button class="btn btn-icon" style="width: 20px; height: 20px" title="关闭提示" @click="exported = null">
+      <button class="btn btn-icon" style="width: 20px; height: 20px" title="完成并返回第一步" @click="finish">
         <Icon name="close" :size="12" />
       </button>
     </div>
@@ -523,7 +539,7 @@ async function copy() {
       <div class="card">
         <div class="card-head"><Icon name="database" :size="14" /><h4>1 · 数据来源</h4></div>
         <div class="card-body col" style="gap: 10px">
-          <div class="form-grid three">
+          <div class="source-grid">
             <div class="field">
               <label class="field-label">连接 *</label>
               <select v-model="connName"><option v-for="c in store.connections" :key="c.name" :value="c.name">{{ c.name }}</option></select>
@@ -535,12 +551,16 @@ async function copy() {
                 <option v-for="d in databases" :key="d.name" :value="d.name">{{ d.name }}</option>
               </select>
             </div>
-            <div class="field">
-              <label class="field-label">每表最多行数</label>
-              <input v-model.number="maxRows" type="number" min="1" max="500000" />
+            <div v-if="source === 'table'" class="field">
+              <label class="field-label">{{ redisMode ? '键模式 (SCAN MATCH)' : isRelational ? '表名 *' : isES ? '索引名 *' : '集合名 *' }}</label>
+              <select v-if="!redisMode" v-model="tableName">
+                <option value="">{{ dbName ? `选择${isRelational ? '表' : isES ? '索引' : '集合'}…` : '请先选择数据库' }}</option>
+                <option v-for="t in tables" :key="t.name" :value="t.name">{{ t.name }}</option>
+              </select>
+              <input v-else v-model="tableName" placeholder="* 匹配全部，如 user:*" />
             </div>
           </div>
-          <div class="row" style="gap: 14px">
+          <div class="row wrap" style="gap: 14px">
             <template v-if="isRelational">
               <label class="check-line"><input type="radio" value="table" v-model="source" /> 导出表数据</label>
               <label class="check-line"><input type="radio" value="sql" v-model="source" /> 使用自定义 SQL</label>
@@ -559,19 +579,9 @@ async function copy() {
               <label class="check-line"><input type="radio" value="table" v-model="source" /> 导出键（命令）</label>
               <span class="field-hint">Redis 以可回放原生命令（SET / HSET / RPUSH / SADD / ZADD + EXPIRE）导出匹配键。</span>
             </template>
+            <label class="inline-field">每表最多行数 <input v-model.number="maxRows" type="number" min="1" max="500000" style="width: 110px" /></label>
           </div>
-          <div v-if="source === 'table' && !redisMode" class="field">
-            <label class="field-label">{{ isRelational ? '表名 *' : isES ? '索引名 *' : '集合名 *' }}</label>
-            <select v-model="tableName">
-              <option value="">{{ dbName ? `选择${isRelational ? '表' : isES ? '索引' : '集合'}…` : '请先选择数据库' }}</option>
-              <option v-for="t in tables" :key="t.name" :value="t.name">{{ t.name }}</option>
-            </select>
-          </div>
-          <div v-else-if="source === 'table' && redisMode" class="field">
-            <label class="field-label">键模式 (SCAN MATCH)</label>
-            <input v-model="tableName" placeholder="* 匹配全部，如 user:*" />
-          </div>
-          <div v-else-if="source === 'sql'" class="field">
+          <div v-if="source === 'sql'" class="field">
             <label class="field-label">{{ isES ? '查询 DSL *' : 'SQL 语句 *' }}</label>
             <textarea
               v-model="sql"
@@ -582,7 +592,7 @@ async function copy() {
             <span v-if="isES" class="field-hint">DSL 为 _search 请求体；可带 <code>index</code> 指定索引。size 会按「每表最多行数」限制。</span>
           </div>
           <div v-else class="field-hint">
-            将导出该数据库下所有表（结构与 / 或数据）。生成的是可回放的 SQL 脚本，请在第 2 步选择导出内容、第 3 步选择目录后点击「生成并下载」。
+            将导出该数据库下所有表（结构与 / 或数据）。生成的是可回放的 SQL 脚本，请在第 2 步选择导出内容、第 3 步选择目录后点击「导出」。
           </div>
         </div>
       </div>
@@ -636,8 +646,7 @@ async function copy() {
                   <input v-model="nullText" placeholder="留空 = 空字符串" />
                 </div>
                 <div v-if="format === 'sql'" class="field">
-                  <label class="field-label">INSERT 目标表</label>
-                  <input v-model="sqlTarget" placeholder="与源表同名" />
+                  <label class="inline-field">INSERT 目标表 <input v-model="sqlTarget" placeholder="与源表同名" class="grow" /></label>
                 </div>
                 <div v-if="format === 'es_bulk'" class="field">
                   <label class="field-label">Bulk 目标索引</label>
@@ -655,14 +664,16 @@ async function copy() {
         <div class="card-head"><Icon name="folder" :size="14" /><h4>3 · 导出目录</h4></div>
         <div class="card-body col" style="gap: 8px">
           <template v-if="runtimeMode === 'gui'">
-            <button type="button" class="btn" @click="pickDirectory">
-              <Icon name="folder" :size="13" /> {{ exportDir ? "更换导出目录" : "选择导出目录" }}
-            </button>
-            <div v-if="exportDir" class="row wrap" style="gap: 6px">
-              <span class="badge badge-ok" :title="exportDir">{{ exportDir }}</span>
-              <button class="btn btn-sm" @click="exportDir = ''">清除目录</button>
+            <div class="row wrap" style="gap: 8px; align-items: center">
+              <button type="button" class="btn" @click="pickDirectory">
+                <Icon name="folder" :size="13" /> {{ exportDir ? "更换导出目录" : "选择导出目录" }}
+              </button>
+              <template v-if="exportDir">
+                <span class="badge badge-ok" :title="exportDir">{{ exportDir }}</span>
+                <button class="btn btn-sm" @click="exportDir = ''">清除目录</button>
+              </template>
             </div>
-            <span v-else class="field-hint">选择后，导出的文件会写入该目录；未选择时仍可使用浏览器下载。</span>
+            <span v-if="!exportDir" class="field-hint">选择后，导出的文件会写入该目录；未选择时仍可使用浏览器下载。</span>
           </template>
           <span v-else class="field-hint">Web 模式不支持写入服务端目录，导出文件会下载到浏览器默认目录。</span>
         </div>
@@ -681,11 +692,16 @@ async function copy() {
       </span>
       <span class="grow"></span>
       <span v-if="exported" class="badge badge-ok"><Icon name="check" :size="11" /> 已导出</span>
-      <button class="btn" :disabled="busy" @click="copy"><Icon name="copy" :size="13" /> 复制内容</button>
-      <button class="btn btn-primary" :disabled="busy" @click="download">
-        <span v-if="busy" class="spinner" style="width: 12px; height: 12px"></span>
-        <Icon v-else name="download" :size="13" /> {{ busy ? "正在生成…" : exported ? (hasExportDir ? "重新导出" : "重新下载") : (hasExportDir ? "生成并保存到目录" : "生成并下载") }}
-      </button>
+      <template v-if="exported">
+        <button class="btn btn-primary" @click="finish"><Icon name="check" :size="13" /> 完成</button>
+      </template>
+      <template v-else>
+        <button class="btn" :disabled="busy" @click="copy"><Icon name="copy" :size="13" /> 复制内容</button>
+        <button class="btn btn-primary" :disabled="busy" @click="download">
+          <span v-if="busy" class="spinner" style="width: 12px; height: 12px"></span>
+          <Icon v-else name="download" :size="13" /> {{ busy ? "正在生成…" : "导出" }}
+        </button>
+      </template>
     </div>
   </div>
 </template>
@@ -698,4 +714,5 @@ async function copy() {
 .sql-input { width: 100%; resize: vertical; }
 .field-hint.warn { color: var(--warn); }
 .export-done { flex-shrink: 0; margin: 8px 10px 0; padding: 9px 12px; font-size: var(--fs-sm); }
+.source-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 190px)); gap: 12px; }
 </style>

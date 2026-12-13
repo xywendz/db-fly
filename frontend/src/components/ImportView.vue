@@ -25,6 +25,8 @@ const dbName = ref(props.tab.database ?? "");
 const tableName = ref(props.tab.table ?? "");
 const path = ref("");
 const pickedName = ref("");
+const source = ref<"file" | "text">("file"); // 导入来源：默认选择文件
+const pastedText = ref("");
 const format = ref(props.tab.format || "sql");
 const sheet = ref("");
 // 连接类型感知：关系型支持全部格式；文档/键值库没有 SQL 概念，导入不提供 SQL 脚本。
@@ -38,9 +40,15 @@ watch(connName, () => {
   if (!isRelational.value && format.value === "sql") format.value = "csv";
   if (connName.value) store.loadDatabases(connName.value).catch(() => {});
 }, { immediate: true });
+// 切到不支持粘贴的文本格式（CSV/TSV/Excel）时，自动回到文件模式，避免隐藏的来源导致空导入。
+watch(format, () => {
+  if (!canPasteText.value) source.value = "file";
+  if (!canAutoCreate.value) autoCreateTable.value = false;
+});
 const hasHeader = ref(true);
 const batchSize = ref(500);
 const transaction = ref(true);
+const autoCreateTable = ref(false);
 const dryRun = ref(true);
 const busy = ref(false);
 const result = ref<ImportOutcomeDTO | null>(null);
@@ -138,9 +146,57 @@ const tables = computed(() =>
   dbName.value ? store.objectsCache[store.cacheKey(connName.value, dbName.value)] || [] : [],
 );
 const needHeader = computed(() => format.value === "csv" || format.value === "tsv" || format.value === "xlsx");
+// 粘贴文本只支持 SQL / JSON；其余格式（含 Excel）仍只能选择文件。
+const canPasteText = computed(() => format.value === "sql" || format.value === "json");
+// 自动建表仅对结构化数据有意义，且需要关系型模块提供建表能力。
+const canAutoCreate = computed(
+  () => isRelational.value && format.value !== "sql",
+);
 // 关系型模块都声明了事务能力；文档/键值型没有事务，界面不宣称「单事务」。
 const txMode = computed(() => transaction.value && isRelational.value);
 const formatLabel = computed(() => FORMATS.find((f) => f.value === format.value)?.label ?? format.value);
+const pastePlaceholder = computed(() => format.value === "sql"
+  ? "CREATE TABLE t (...);\nINSERT INTO t VALUES (...);"
+  : '[{ "id": 1, "name": "alice" },\n { "id": 2, "name": "bob" }]');
+
+// 各步骤的说明统一收进「?」浮层提示（与设置页 / 连接对话框一致），不再占用正文。
+const targetTip = computed(() => {
+  if (isES.value && format.value !== "sql") {
+    return "Elasticsearch 每批数据通过 _bulk NDJSON 一次写入；JSON / NDJSON 文件每行一个文档，可带 _id 指定文档 ID（不会写入 _source）。先「预览」核对将要发送的 bulk 内容再导入。";
+  }
+  if (format.value === "sql") {
+    return "SQL 脚本可自带建库 / 建表语句（如 CREATE DATABASE、CREATE TABLE），因此目标库与表均可留空；若未选库且脚本中也没有建库 / 建表语句，导入会报错。";
+  }
+  return "数据文件（CSV / TSV / Excel / JSON）默认写入已存在的目标表；勾选「自动创建表」后，目标表不存在时可按文件列推断类型自动建表。请填写目标数据库与表名。";
+});
+const filePathTip = computed(() => runtimeMode === "web"
+  ? "文件已上传到服务端临时目录，重新选择即可替换；关闭服务后自动清理。"
+  : "已通过系统文件对话框选择，路径会自动填入；如需也可手动粘贴完整路径。");
+const pasteTip = computed(() => format.value === "sql"
+  ? "多条 SQL 按顺序执行，可自带建库 / 建表语句。"
+  : "支持 JSON 对象数组或每行一个 JSON 对象（NDJSON）。");
+const batchTip = "每批写入的行数。单事务模式下整份文件一次性提交，本设置不生效。";
+const autoCreateTip = "目标表不存在时按采样行推断列类型：整数→INTEGER、小数→DECIMAL(18,4)、其余默认 VARCHAR(255)；已存在的表不会被覆盖，仅追加数据。勾选后目标表可直接输入新表名。";
+const txTip = computed(() => {
+  if (isES.value) return "Elasticsearch 没有跨文档事务：每批一次 _bulk，逐条动作各自原子；失败时会在结果中列出具体错误。";
+  if (format.value === "sql") return "整篇脚本在同一个事务中顺序执行，任一条失败即回滚，不会留下半截数据；MySQL 的 DDL（CREATE / ALTER / DROP / TRUNCATE）会隐式提交，无法随事务回滚。";
+  return "整个导入在一个事务内完成，任一条语句失败则整体回滚，不会留下半截数据。";
+});
+
+// 「?」提示：鼠标移入或键盘聚焦即显示，浮层挂在 body 上，不受滚动区裁切。
+const tip = ref<{ text: string; x: number; y: number } | null>(null);
+function updateTip(e: Event) {
+  const el = (e.target as HTMLElement | null)?.closest?.(".imp-tip") as HTMLElement | null;
+  if (!el) { tip.value = null; return; }
+  const rect = el.getBoundingClientRect();
+  const half = 150;
+  tip.value = {
+    text: el.dataset.tip || "",
+    x: Math.min(Math.max(rect.left + rect.width / 2, half + 8), window.innerWidth - half - 8),
+    y: rect.top,
+  };
+}
+function hideTip() { tip.value = null; }
 
 // GUI 模式走 Wails 原生文件对话框；Web 模式走浏览器选文件 + /api/upload 上传。
 async function pickFile() {
@@ -163,17 +219,28 @@ async function pickFile() {
   }
 }
 
+function importSourceReady(): boolean {
+  if (source.value === "text") {
+    if (!canPasteText.value) { error.value = "当前格式不支持粘贴文本"; return false; }
+    if (!pastedText.value.trim()) { error.value = "请粘贴要导入的 SQL / JSON 文本"; return false; }
+    return true;
+  }
+  if (!path.value.trim()) { error.value = "请先选择要导入的文件"; return false; }
+  return true;
+}
+
 function next() {
   error.value = "";
   if (step.value === 1) {
     if (!connName.value) { error.value = "请选择目标连接"; return; }
-    // SQL 脚本可自带建库 / 建表语句，目标库与表可留空；数据文件仍需指定已存在的目标表。
+    // SQL 脚本可自带建库 / 建表语句，目标库与表可留空；数据文件仍需指定目标表
+    // （自动建表开启时表也不存在，但表名必须填，用于建表）。
     if (format.value !== "sql") {
       if (!dbName.value.trim()) { error.value = "请填写目标数据库"; return; }
       if (!tableName.value.trim()) { error.value = "请填写目标表"; return; }
     }
   } else if (step.value === 2) {
-    if (!path.value.trim()) { error.value = "请先选择要导入的文件"; return; }
+    if (!importSourceReady()) return;
   }
   step.value = Math.min(4, step.value + 1);
 }
@@ -186,7 +253,7 @@ async function run(dry: boolean) {
   importProgress.value = null;
   unsubscribeProgress?.();
   unsubscribeProgress = null;
-  if (!path.value.trim()) { error.value = "请先选择要导入的文件"; step.value = 2; return; }
+  if (!importSourceReady()) { step.value = 2; return; }
   dryRun.value = dry;
   const jobID = api.newImportJobID();
   busy.value = true;
@@ -206,13 +273,15 @@ async function run(dry: boolean) {
     result.value = await api.importFile({
       conn: connName.value,
       ref: { database: dbName.value.trim(), name: tableName.value.trim() },
-      path: path.value.trim(),
+      path: source.value === "file" ? path.value.trim() : "",
+      text: source.value === "text" ? pastedText.value : undefined,
       format: format.value,
       sheet: sheet.value || undefined,
       has_header: hasHeader.value,
       batch_size: batchSize.value,
       transaction: transaction.value,
       dry_run: dry,
+      auto_create_table: autoCreateTable.value,
       job_id: jobID,
     });
     settleLog("ok");
@@ -235,6 +304,9 @@ function restart() {
   error.value = "";
   path.value = "";
   pickedName.value = "";
+  source.value = "file";
+  pastedText.value = "";
+  autoCreateTable.value = false;
   dryRun.value = true;
   sqlLog.value = [];
   logTotal.value = 0;
@@ -269,7 +341,13 @@ function restart() {
       </button>
     </div>
 
-    <div class="page-body scroll">
+    <div
+      class="page-body scroll"
+      @mouseover="updateTip"
+      @mouseout="updateTip"
+      @focusin="updateTip"
+      @focusout="hideTip"
+    >
       <template v-if="step === 1">
         <div class="card">
           <div class="card-head"><Icon name="database" :size="14" /><h4>导入目标</h4></div>
@@ -279,7 +357,10 @@ function restart() {
               <select v-model="connName"><option v-for="c in store.connections" :key="c.name" :value="c.name">{{ c.name }}</option></select>
             </div>
             <div class="field">
-              <label class="field-label">文件格式</label>
+              <label class="field-label">
+                文件格式
+                <span class="imp-tip" tabindex="0" :data-tip="targetTip">?</span>
+              </label>
               <select v-model="format"><option v-for="f in importFormats" :key="f.value" :value="f.value">{{ f.label }}</option></select>
             </div>
             <div class="field">
@@ -291,36 +372,39 @@ function restart() {
             </div>
             <div class="field">
               <label class="field-label">{{ isRelational ? '目标表' : isES ? '目标索引' : '目标集合' }}<span v-if="format !== 'sql'" class="req"> *</span></label>
-              <select v-model="tableName">
+              <select v-if="!(autoCreateTable && canAutoCreate)" v-model="tableName">
                 <option value="">{{ dbName ? `选择${isRelational ? '表' : isES ? '索引' : '集合'}…` : '请先选择数据库' }}</option>
                 <option v-for="t in tables" :key="t.name" :value="t.name">{{ t.name }}</option>
               </select>
+              <input v-else v-model="tableName" class="mono" placeholder="输入要新建的表名" />
             </div>
+            <label v-if="canAutoCreate" class="check-line span-2 auto-create-line">
+              <input type="checkbox" v-model="autoCreateTable" /> 自动创建表（目标表不存在时按文件列推断类型新建）
+              <span class="imp-tip" tabindex="0" :data-tip="autoCreateTip">?</span>
+            </label>
           </div>
-        </div>
-        <div v-if="isES && format !== 'sql'" class="alert alert-info">
-          <Icon name="info" :size="14" />
-          <span>
-            Elasticsearch 每批数据通过 <code>_bulk</code> NDJSON 一次写入；JSON / NDJSON 文件每行一个文档，
-            可带 <code>_id</code> 指定文档 ID（不会写入 _source）。先「预览」核对将要发送的 bulk 内容再导入。
-          </span>
-        </div>
-        <div class="alert alert-info">
-          <Icon name="info" :size="14" />
-          <span v-if="format === 'sql'">
-            SQL 脚本可自带建库 / 建表语句（如 <code>CREATE DATABASE</code>、<code>CREATE TABLE</code>），因此目标库与表均可留空。
-            若未选择数据库且脚本中也没有建库 / 建表语句，导入会报错提示。
-          </span>
-          <span v-else>
-            数据文件（CSV / TSV / Excel / JSON）需写入<strong>已存在</strong>的目标表，请填写目标数据库与表名。
-          </span>
         </div>
       </template>
 
       <template v-else-if="step === 2">
         <div class="card">
-          <div class="card-head"><Icon name="file" :size="14" /><h4>选择要导入的文件 · {{ formatLabel }}</h4></div>
+          <div class="card-head"><Icon name="file" :size="14" /><h4>选择导入来源 · {{ formatLabel }}</h4></div>
           <div class="card-body col" style="gap: 10px">
+            <div class="source-tabs">
+              <button type="button" class="source-tab" :class="{ active: source === 'file' }" @click="source = 'file'">
+                <Icon name="file" :size="13" /> 选择文件（默认）
+              </button>
+              <button
+                v-if="canPasteText"
+                type="button"
+                class="source-tab"
+                :class="{ active: source === 'text' }"
+                @click="source = 'text'"
+              >
+                <Icon name="edit" :size="13" /> 粘贴文本
+              </button>
+            </div>
+            <template v-if="source === 'file'">
             <button type="button" class="file-picker" @click="pickFile">
               <Icon name="upload" :size="20" />
               <span class="col" style="gap: 2px">
@@ -329,7 +413,10 @@ function restart() {
               </span>
             </button>
             <div class="field">
-              <label class="field-label">{{ runtimeMode === "web" ? "服务端临时文件路径 *" : "文件绝对路径 *" }}</label>
+              <label class="field-label">
+                {{ runtimeMode === "web" ? "服务端临时文件路径 *" : "文件绝对路径 *" }}
+                <span class="imp-tip" tabindex="0" :data-tip="filePathTip">?</span>
+              </label>
               <div class="row" style="gap: 6px">
                 <Icon name="file" :size="15" class="dim" />
                 <input
@@ -339,9 +426,19 @@ function restart() {
                   :placeholder="runtimeMode === 'web' ? '请点击上方按钮上传文件' : 'D:\\data\\users.csv'"
                 />
               </div>
-              <span class="field-hint">{{ runtimeMode === "web"
-                ? "文件已上传到服务端临时目录，重新选择即可替换；关闭服务后自动清理。"
-                : "已通过系统文件对话框选择，路径会自动填入；如需也可手动粘贴完整路径。" }}</span>
+            </div>
+            </template>
+            <div v-else class="field">
+              <label class="field-label">
+                粘贴 {{ format === 'sql' ? 'SQL 脚本' : 'JSON / NDJSON' }} 文本 *
+                <span class="imp-tip" tabindex="0" :data-tip="pasteTip">?</span>
+              </label>
+              <textarea
+                v-model="pastedText"
+                class="mono import-textarea"
+                rows="14"
+                :placeholder="pastePlaceholder"
+              ></textarea>
             </div>
           </div>
         </div>
@@ -356,20 +453,26 @@ function restart() {
               <input v-model="sheet" placeholder="留空使用第一个工作表" />
             </div>
             <div class="field">
-              <label class="field-label">每批行数</label>
+              <label class="field-label">
+                每批行数
+                <span class="imp-tip" tabindex="0" :data-tip="batchTip">?</span>
+              </label>
               <input v-model.number="batchSize" type="number" min="1" max="10000" :disabled="txMode && format !== 'sql'" />
-              <span v-if="txMode && format !== 'sql'" class="field-hint">单事务模式下整份文件一次性提交，本设置不生效</span>
             </div>
             <div class="col span-2" style="gap: 8px">
               <label v-if="needHeader" class="check-line"><input type="checkbox" v-model="hasHeader" /> 首行为表头（列名）</label>
-              <label v-if="!isES" class="check-line"><input type="checkbox" v-model="transaction" /> 使用事务（整个导入在一个事务内完成，任一语句失败则整体回滚）</label>
-              <span v-if="!isES && transaction && format === 'sql'" class="field-hint">
-                整篇脚本在同一个事务中顺序执行，任一条失败即回滚，不会留下半截数据。
-                MySQL 的 DDL（<code>CREATE</code> / <code>ALTER</code> / <code>DROP</code> / <code>TRUNCATE</code>）会隐式提交，无法随事务回滚。
-              </span>
-              <span v-if="isES" class="field-hint">
-                Elasticsearch 没有跨文档事务：每批一次 <code>_bulk</code>，逐条动作各自原子；失败时会在结果中列出具体错误。
-              </span>
+              <label v-if="canAutoCreate" class="check-line">
+                <input type="checkbox" v-model="autoCreateTable" /> 自动创建表
+                <span class="imp-tip" tabindex="0" :data-tip="autoCreateTip">?</span>
+              </label>
+              <label v-if="!isES" class="check-line">
+                <input type="checkbox" v-model="transaction" /> 使用事务
+                <span class="imp-tip" tabindex="0" :data-tip="txTip">?</span>
+              </label>
+              <label v-else class="check-line">
+                Elasticsearch 批量写入
+                <span class="imp-tip" tabindex="0" :data-tip="txTip">?</span>
+              </label>
             </div>
           </div>
         </div>
@@ -485,6 +588,14 @@ function restart() {
       </template>
     </div>
   </div>
+
+  <Teleport to="body">
+    <div
+      v-if="tip"
+      class="imp-tip-pop"
+      :style="{ left: tip.x + 'px', top: tip.y + 'px' }"
+    >{{ tip.text }}</div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -503,6 +614,11 @@ function restart() {
 .page-body > .log-card { flex: 1 1 auto; min-height: 190px; overflow: hidden; }
 .page-body > .log-empty { flex: 1 1 auto; min-height: 190px; }
 .log-empty { height: auto; }
+.source-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+.source-tab { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text-dim); font: inherit; font-size: 12px; cursor: pointer; }
+.source-tab:hover { background: var(--surface-2); }
+.source-tab.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-hover); }
+.import-textarea { width: 100%; resize: vertical; min-height: 220px; padding: 9px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); color: var(--text); font-size: 12px; line-height: 1.6; }
 .file-picker { display: flex; align-items: center; gap: 12px; width: 100%; padding: 16px; border: 1px dashed var(--border-strong); border-radius: var(--radius); background: var(--surface-2); cursor: pointer; font: inherit; color: inherit; text-align: left; }
 .file-picker:hover { border-color: var(--accent); }
 .file-picker:hover { border-color: var(--accent); }
@@ -528,5 +644,21 @@ function restart() {
 .sql-log-row.ok .sql-log-flag { color: var(--ok); }
 .sql-log-row.error .sql-log-flag { color: var(--danger); }
 .req { color: var(--danger); margin-left: 2px; }
+.auto-create-line { align-self: center; }
+.imp-tip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; margin-left: 5px; border-radius: 50%;
+  border: 1px solid var(--border-strong); color: var(--text-faint);
+  font-size: 10px; font-weight: 700; line-height: 1; cursor: help;
+  vertical-align: middle; flex-shrink: 0; outline: none;
+}
+.imp-tip:hover, .imp-tip:focus { color: var(--accent-hover); border-color: var(--accent); background: var(--accent-soft); }
+.imp-tip-pop {
+  position: fixed; z-index: 300; transform: translate(-50%, calc(-100% - 10px));
+  max-width: 300px; padding: 8px 10px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text);
+  box-shadow: var(--shadow); font-size: var(--fs-xs); line-height: 1.55;
+  white-space: normal; pointer-events: none;
+}
 .alert code { font-family: var(--mono); font-size: 10px; background: var(--surface-3); padding: 1px 4px; border-radius: 3px; }
 </style>

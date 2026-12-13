@@ -71,6 +71,11 @@ func (c *cli) connAddCmd() *cobra.Command {
 			if !cmd.Flags().Changed("port") {
 				port = domain.DefaultPort(selectedKind)
 			}
+			// 文件型数据库留空 Host 才走默认库（app 层解析为数据目录 default.db），
+			// 不能沿用其它类型的 127.0.0.1 默认值。
+			if selectedKind.IsFileBased() && !cmd.Flags().Changed("host") {
+				host = ""
+			}
 			params, err := parseParams(paramsText)
 			if err != nil {
 				return err
@@ -106,7 +111,7 @@ func (c *cli) connAddCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "连接名称（必填）")
 	cmd.Flags().StringVar(&kind, "kind", string(domain.KindMySQL),
 		"数据库类型: mysql/sqlserver/mongodb/postgresql/oracle/sqlite/redis/elasticsearch")
-	cmd.Flags().StringVar(&host, "host", "127.0.0.1", "主机（SQLite 为数据库文件路径）")
+	cmd.Flags().StringVar(&host, "host", "127.0.0.1", "主机（SQLite 为数据库文件路径，省略则为数据目录下的默认库）")
 	cmd.Flags().IntVar(&port, "port", 3306, "端口（默认按 --kind 自动选择；SQLite 可为 0）")
 	cmd.Flags().StringVar(&user, "user", "root", "用户名")
 	cmd.Flags().StringVar(&database, "database", "", "默认数据库")

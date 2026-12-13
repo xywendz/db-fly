@@ -347,6 +347,8 @@ export interface ImportRequest {
   batch_size?: number;
   transaction?: boolean;
   dry_run?: boolean;
+  auto_create_table?: boolean;
+  text?: string;
   job_id?: string;
 }
 
@@ -376,6 +378,8 @@ export interface AppInfo {
   name: string;
   version: string;
   data_dir: string;
+  default_sqlite_path: string;
+  default_download_dir: string;
   secrets_name: string;
   kinds: string[];
   repository?: string;

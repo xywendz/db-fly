@@ -1,5 +1,7 @@
 // Package sqlite 是 SQLite 垂直业务模块（modernc.org/sqlite，纯 Go，无需 CGO）。
-// 连接配置中的 Host 即数据库文件路径（也可用 params.file 指定，":memory:" 表示内存库）。
+// 连接配置中的 Host 即数据库文件路径（也可用 params.file 指定）。
+// 业务层（app）会把留空的路径解析为数据目录下的默认库 default.db；直接调用本模块时
+// 若路径仍为空（或显式填 ":memory:"），则退回内存库，每个会话拥有独立的一份数据。
 package sqlite
 
 import (
@@ -7,6 +9,7 @@ import (
 	"database/sql"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 
@@ -23,17 +26,25 @@ func (providerImpl) Kind() domain.Kind { return domain.KindSQLite }
 
 func (providerImpl) Capabilities() domain.CapabilitySet { return capabilitySet() }
 
-func buildDSN(cfg domain.ConnectionConfig) (string, error) {
-	path := cfg.Params["file"]
+// memSeq 为每个内存会话分配独立库名：不同连接之间互不共享表和数据。
+var memSeq atomic.Uint64
+
+// sourcePath 返回用户配置的数据库文件路径（params.file 优先于 Host），已去除首尾空白。
+func sourcePath(cfg domain.ConnectionConfig) string {
+	path := strings.TrimSpace(cfg.Params["file"])
 	if path == "" {
-		path = cfg.Host
+		path = strings.TrimSpace(cfg.Host)
 	}
-	if strings.TrimSpace(path) == "" {
-		return "", domain.NewError(domain.CodeValidation, "sqlite.dsn",
-			"请在主机栏（或 params.file）填写 SQLite 数据库文件路径")
-	}
-	if path == ":memory:" {
-		return "file:sqlitememory?mode=memory&cache=shared&_pragma=busy_timeout(5000)", nil
+	return path
+}
+
+func buildDSN(cfg domain.ConnectionConfig) (string, error) {
+	path := sourcePath(cfg)
+	// 未填写文件路径（或显式填写 :memory:）时一律使用内存库，不再要求必须给出路径。
+	// cache=shared 保证会话内多个连接共用同一份内存数据；独立库名避免不同连接串数据。
+	if path == "" || path == ":memory:" {
+		name := "dbfly_mem_" + strconv.FormatUint(memSeq.Add(1), 10)
+		return "file:" + name + "?mode=memory&cache=shared&_pragma=busy_timeout(5000)", nil
 	}
 	if strings.Contains(path, "?") {
 		return path, nil
@@ -135,8 +146,12 @@ func (s *session) ServerInfo(ctx context.Context) (domain.ServerInfo, error) {
 	if err := s.db.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&version); err != nil {
 		return domain.ServerInfo{}, s.mapErr(err)
 	}
+	host := sourcePath(s.cfg)
+	if host == "" || host == ":memory:" {
+		host = ":memory:"
+	}
 	return domain.ServerInfo{
-		Kind: domain.KindSQLite, Version: version, Edition: "SQLite", Host: s.cfg.Host,
+		Kind: domain.KindSQLite, Version: version, Edition: "SQLite", Host: host,
 	}, nil
 }
 

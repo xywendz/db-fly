@@ -31,29 +31,33 @@ type ObjectRequest struct {
 	Ref  domain.ObjectRef `json:"ref"`
 }
 
-// ImportRequest 包装一次文件导入请求。
+// ImportRequest 包装一次导入请求（文件或粘贴文本）。
 type ImportRequest struct {
-	Conn        string           `json:"conn"`
-	Ref         domain.ObjectRef `json:"ref"`
-	Path        string           `json:"path"`
-	Format      string           `json:"format"`
-	Sheet       string           `json:"sheet"`
-	HasHeader   bool             `json:"has_header"`
-	BatchSize   int              `json:"batch_size"`
-	Transaction bool             `json:"transaction"`
-	DryRun      bool             `json:"dry_run"`
+	Conn            string           `json:"conn"`
+	Ref             domain.ObjectRef `json:"ref"`
+	Path            string           `json:"path"`
+	Format          string           `json:"format"`
+	Sheet           string           `json:"sheet"`
+	HasHeader       bool             `json:"has_header"`
+	BatchSize       int              `json:"batch_size"`
+	Transaction     bool             `json:"transaction"`
+	DryRun          bool             `json:"dry_run"`
+	AutoCreateTable bool             `json:"auto_create_table"`
+	Text            string           `json:"text"`
 	// JobID 由前端生成，用于把进度事件关联到当前导入任务。
 	JobID string `json:"job_id"`
 }
 
 // AppInfo 描述运行时信息，供「关于 / 设置」页展示。
 type AppInfo struct {
-	Name        string   `json:"name"`
-	Version     string   `json:"version"`
-	DataDir     string   `json:"data_dir"`
-	SecretsName string   `json:"secrets_name"`
-	Kinds       []string `json:"kinds"`
-	Repository  string   `json:"repository,omitempty"`
+	Name              string   `json:"name"`
+	Version           string   `json:"version"`
+	DataDir            string   `json:"data_dir"`
+	DefaultSQLitePath  string   `json:"default_sqlite_path"`
+	DefaultDownloadDir string   `json:"default_download_dir"`
+	SecretsName        string   `json:"secrets_name"`
+	Kinds              []string `json:"kinds"`
+	Repository         string   `json:"repository,omitempty"`
 }
 
 // ImportOutcomeDTO 是 app.ImportOutcome 的前端镜像，移除了不可序列化的内部字段。

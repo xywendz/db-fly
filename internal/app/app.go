@@ -273,6 +273,7 @@ func (a *App) Session(ctx context.Context, nameOrID string) (domain.Session, err
 	if err != nil {
 		return nil, err
 	}
+	full = a.resolveSQLiteHost(full)
 	openCtx, cancel := context.WithTimeout(ctx, full.EffectiveTimeout())
 	defer cancel()
 
@@ -307,7 +308,8 @@ func ValidateConnection(c domain.ConnectionConfig) error {
 	if !c.Kind.Valid() {
 		return domain.NewError(domain.CodeValidation, "connection", "不支持的数据库类型 %q", c.Kind)
 	}
-	if c.Host == "" {
+	// 文件型数据库（SQLite）用 Host（或 params.file）保存文件路径：留空表示内存库，允许提交。
+	if c.Host == "" && !c.Kind.IsFileBased() {
 		return domain.NewError(domain.CodeValidation, "connection", "主机地址不能为空")
 	}
 	// 文件型数据库（SQLite）用 Host 保存文件路径，不需要端口。

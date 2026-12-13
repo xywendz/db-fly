@@ -12,6 +12,7 @@ const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
 const store = useWorkspace();
 
 const kinds = ref<KindInfo[]>([]);
+const defaultSQLitePath = ref("");
 const step = ref<1 | 2>(1);
 const form = ref<ConnectionConfig>(blankFor("mysql"));
 const password = ref("");
@@ -21,6 +22,30 @@ const testState = ref<{ level: "ok" | "error" | "info"; text: string } | null>(n
 const errors = ref<Record<string, string>>({});
 const showAdvanced = ref(false);
 const extraParams = ref<{ key: string; value: string }[]>([]);
+// SQLite 路径说明收进「?」提示：鼠标移入即显示，浮层挂在 body 上，不受弹窗滚动区裁切。
+const sqlitePathTip = computed(
+  () =>
+    `留空使用数据目录下的默认库${defaultSQLitePath.value ? `（${defaultSQLitePath.value}）` : "（default.db）"}，数据持久保存；` +
+    `填路径则打开指定文件（不存在时自动创建）；显式填 :memory: 才使用内存库（关闭后数据不保留）。`,
+);
+const pathTip = ref<{ text: string; x: number; y: number } | null>(null);
+function updatePathTip(e: Event) {
+  const el = (e.target as HTMLElement | null)?.closest?.(".field-tip") as HTMLElement | null;
+  if (!el) {
+    pathTip.value = null;
+    return;
+  }
+  const rect = el.getBoundingClientRect();
+  const half = 150;
+  pathTip.value = {
+    text: el.dataset.tip || "",
+    x: Math.min(Math.max(rect.left + rect.width / 2, half + 8), window.innerWidth - half - 8),
+    y: rect.top,
+  };
+}
+function hidePathTip() {
+  pathTip.value = null;
+}
 // 分组：下拉选择已有分组，或就地新建一个分组名（保存连接时由后端登记，避免拼写差异产生两个分组）。
 const newGroupMode = ref(false);
 const newGroupName = ref("");
@@ -55,11 +80,19 @@ const availableKinds = computed<Kind[]>(() =>
 );
 
 async function ensureKinds() {
-  if (kinds.value.length) return;
-  try {
-    kinds.value = await api.listKinds();
-  } catch {
-    kinds.value = [];
+  if (!kinds.value.length) {
+    try {
+      kinds.value = await api.listKinds();
+    } catch {
+      kinds.value = [];
+    }
+  }
+  if (!defaultSQLitePath.value) {
+    try {
+      defaultSQLitePath.value = (await api.info()).default_sqlite_path;
+    } catch {
+      defaultSQLitePath.value = "";
+    }
   }
 }
 
@@ -139,7 +172,7 @@ function validate(): boolean {
   const e: Record<string, string> = {};
   if (!form.value.name?.trim()) e.name = "请填写连接名称";
   if (cfg.value.fileBased) {
-    if (!form.value.host?.trim() && !getParam("file")) e.host = "请填写数据库文件路径";
+    // SQLite 文件路径留空表示内存库，属于合法配置，不再强制校验。
   } else {
     if (!form.value.host?.trim()) e.host = "请填写主机地址";
     if (!form.value.port || form.value.port < 1 || form.value.port > 65535) {
@@ -217,7 +250,15 @@ async function save() {
     </div>
 
     <!-- 第 2 步：类型专属字段 -->
-    <div v-else class="col" style="gap: 14px">
+    <div
+      v-else
+      class="col"
+      style="gap: 14px"
+      @mouseover="updatePathTip"
+      @mouseout="updatePathTip"
+      @focusin="updatePathTip"
+      @focusout="hidePathTip"
+    >
       <div class="kind-current">
         <span class="kind-icon"><Icon :name="cfg.icon" :size="18" /></span>
         <span class="col" style="gap: 2px">
@@ -235,14 +276,22 @@ async function save() {
           <span v-if="errors.name" class="field-error">{{ errors.name }}</span>
         </div>
         <div class="field span-2">
-          <label class="field-label">{{ cfg.hostLabel }}</label>
+          <label class="field-label">
+            {{ cfg.hostLabel }}
+            <span
+              v-if="cfg.fileBased"
+              class="field-tip"
+              tabindex="0"
+              :data-tip="sqlitePathTip"
+              >?</span
+            >
+          </label>
           <input
             v-model="form.host"
             :placeholder="cfg.hostPlaceholder"
             :class="{ invalid: errors.host }"
           />
           <span v-if="errors.host" class="field-error">{{ errors.host }}</span>
-          <span v-if="cfg.fileBased" class="field-hint">也可填 :memory: 使用内存数据库。文件不存在时会自动创建。</span>
         </div>
         <div v-if="cfg.showPort" class="field">
           <label class="field-label">端口 *</label>
@@ -362,10 +411,33 @@ async function save() {
       </button>
     </template>
   </Modal>
+
+  <Teleport to="body">
+    <div
+      v-if="pathTip"
+      class="field-tip-pop"
+      :style="{ left: pathTip.x + 'px', top: pathTip.y + 'px' }"
+    >{{ pathTip.text }}</div>
+  </Teleport>
 </template>
 
 <style scoped>
 .invalid { border-color: var(--danger); }
+.field-tip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; margin-left: 5px; border-radius: 50%;
+  border: 1px solid var(--border-strong); color: var(--text-faint);
+  font-size: 10px; font-weight: 700; line-height: 1; cursor: help;
+  vertical-align: middle; flex-shrink: 0; outline: none;
+}
+.field-tip:hover, .field-tip:focus { color: var(--accent-hover); border-color: var(--accent); background: var(--accent-soft); }
+.field-tip-pop {
+  position: fixed; z-index: 300; transform: translate(-50%, calc(-100% - 10px));
+  max-width: 300px; padding: 8px 10px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text);
+  box-shadow: var(--shadow); font-size: var(--fs-xs); line-height: 1.55;
+  white-space: normal; pointer-events: none;
+}
 .kind-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .kind-card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; text-align: left; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); color: var(--text); cursor: pointer; min-width: 0; }
 .kind-card:hover { border-color: var(--accent); background: var(--accent-soft); }
