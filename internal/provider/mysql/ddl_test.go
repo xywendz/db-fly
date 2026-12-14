@@ -108,6 +108,45 @@ func TestAlterTableScriptAndRollback(t *testing.T) {
 	}
 }
 
+func TestAlterTableScriptSplitsRecreatedIndex(t *testing.T) {
+	e := &schemaEditor{}
+	ref := domain.ObjectRef{Database: "demo", Name: "users"}
+	// 修改索引 = 先删同名旧索引再按新定义重建，MySQL 不允许放在同一条 ALTER 里。
+	changes := []domain.SchemaChange{
+		{Kind: domain.ChangeDropIndex, IndexName: "idx_email"},
+		{Kind: domain.ChangeAddIndex, Index: domain.IndexSpec{Name: "idx_email", Columns: []string{"email", "nickname"}, Unique: true}},
+	}
+	script, err := e.AlterTableScript(context.Background(), ref, changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(script.Statements) != 2 {
+		t.Fatalf("同名索引重建应拆成 2 条语句，实际 %d: %#v", len(script.Statements), script.Statements)
+	}
+	if !strings.Contains(script.Statements[0], "DROP INDEX `idx_email`") {
+		t.Errorf("第一条语句应先删除旧索引: %s", script.Statements[0])
+	}
+	if !strings.Contains(script.Statements[1], "ADD UNIQUE INDEX `idx_email` (`email`, `nickname`)") {
+		t.Errorf("第二条语句应重建索引: %s", script.Statements[1])
+	}
+}
+
+func TestAlterTableScriptKeepsSingleStatementWithoutRecreate(t *testing.T) {
+	e := &schemaEditor{}
+	ref := domain.ObjectRef{Database: "demo", Name: "users"}
+	changes := []domain.SchemaChange{
+		{Kind: domain.ChangeDropIndex, IndexName: "idx_old"},
+		{Kind: domain.ChangeAddIndex, Index: domain.IndexSpec{Name: "idx_new", Columns: []string{"email"}}},
+	}
+	script, err := e.AlterTableScript(context.Background(), ref, changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(script.Statements) != 1 {
+		t.Fatalf("不同名索引应合并为 1 条语句，实际 %d: %#v", len(script.Statements), script.Statements)
+	}
+}
+
 func TestColumnDefinitionDefaultLiteral(t *testing.T) {
 	def, err := columnDefinition(domain.ColumnSpec{
 		Name: "note", Type: "VARCHAR(64)", Nullable: true,

@@ -5,6 +5,7 @@ import * as api from "@/api/client";
 import type {
   ColumnInfo,
   ColumnSpec,
+  IndexInfo,
   IndexSpec,
   ObjectRef,
   SchemaChange,
@@ -13,7 +14,7 @@ import type {
 } from "@/types/domain";
 import { COMMON_TYPES, CUSTOM_TYPE } from "@/config/columnTypes";
 import Icon from "./ui/Icon.vue";
-import EmptyState from "./ui/EmptyState.vue";
+import ColumnPicker from "./ui/ColumnPicker.vue";
 
 const props = defineProps<{ tab: Tab }>();
 const store = useWorkspace();
@@ -21,12 +22,24 @@ const store = useWorkspace();
 function newCol(): ColumnSpec {
   return { name: "", type: "VARCHAR(255)", nullable: true, primary_key: false, auto_increment: false };
 }
-interface IndexRow { name: string; columns: string; unique: boolean }
-function newIndexRow(): IndexRow { return { name: "", columns: "", unique: false }; }
+interface IndexRow { name: string; columns: string[]; unique: boolean }
+function newIndexRow(): IndexRow { return { name: "", columns: [], unique: false }; }
 interface AlterColumnRow {
   original: ColumnInfo;
   spec: ColumnSpec;
   dropped?: boolean;
+}
+/**
+ * 编辑表时的已有索引行：spec 是可编辑副本，与原定义比较后决定是否产生变更。
+ * 主键索引只读（DROP INDEX 删不掉主键，各数据库语法差异也大）。
+ */
+interface AlterIndexRow {
+  original: IndexInfo;
+  spec: IndexSpec;
+  dropped?: boolean;
+}
+function toIdxSpec(i: IndexInfo): IndexSpec {
+  return { name: i.name, columns: [...(i.columns ?? [])], unique: !!i.unique };
 }
 function toSpec(c: ColumnInfo): ColumnSpec {
   return {
@@ -57,6 +70,7 @@ const activeSub = ref<"fields" | "indexes" | "info">("fields");
 
 const schema = ref<TableSchema | null>(null);
 const alterRows = ref<AlterColumnRow[]>([]);
+const alterIndexes = ref<AlterIndexRow[]>([]);
 const addedColumns = ref<ColumnSpec[]>([]);
 
 const preview = ref("");
@@ -66,7 +80,37 @@ const created = ref(false);
 const loading = ref(false);
 
 const databases = computed(() => store.dbCache[connName.value] || []);
+/** 索引列下拉的候选：当前表单里已命名的字段，去重保序。 */
+const columnNames = computed(() => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const c of columns.value) {
+    const name = c.name.trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+});
 const refObj = computed<ObjectRef>(() => ({ database: dbName.value, name: tableName.value }));
+/** 编辑表时索引列下拉的候选：未删除的现有字段 + 本次新增字段。 */
+const alterColumnNames = computed(() => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: string) => {
+    const name = raw.trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  };
+  for (const r of alterRows.value) {
+    if (!r.dropped) push(r.spec.name);
+  }
+  for (const c of addedColumns.value) push(c.name);
+  return out;
+});
 const canSubmit = computed(() => {
   if (!connName.value || !dbName.value.trim() || !tableName.value.trim()) return false;
   if (isAlter.value) return !!schema.value && busy.value === false;
@@ -109,6 +153,27 @@ function stateText(r: AlterColumnRow) {
   if (otherChanged(r)) bits.push("修改");
   return bits.length ? bits.join(" / ") : "—";
 }
+function indexChanged(r: AlterIndexRow) {
+  const o = toIdxSpec(r.original);
+  return (
+    r.spec.name.trim() !== o.name ||
+    !!r.spec.unique !== !!o.unique ||
+    r.spec.columns.join(",") !== o.columns.join(",")
+  );
+}
+function idxState(r: AlterIndexRow): "keep" | "modify" | "rename" | "drop" {
+  if (r.dropped) return "drop";
+  if (!indexChanged(r)) return "keep";
+  return r.spec.name.trim() !== r.original.name ? "rename" : "modify";
+}
+function idxStateText(r: AlterIndexRow) {
+  const s = idxState(r);
+  return s === "keep" ? "—" : s === "drop" ? "删除" : s === "rename" ? "重命名" : "修改";
+}
+function toggleDropIndex(r: AlterIndexRow) {
+  if (r.original.primary) return;
+  r.dropped = !r.dropped;
+}
 async function onTypePick(spec: ColumnSpec, e: Event) {
   const v = (e.target as HTMLSelectElement).value;
   if (v === CUSTOM_TYPE) {
@@ -144,8 +209,14 @@ function discard() {
         spec: toSpec(c),
         dropped: false,
       }));
+      alterIndexes.value = (schema.value.indexes ?? []).map((i) => ({
+        original: i,
+        spec: toIdxSpec(i),
+        dropped: false,
+      }));
     }
     addedColumns.value = [];
+    indexRows.value = [];
     includeOptions.value = false;
   } else {
     columns.value = [newCol()];
@@ -164,6 +235,7 @@ onMounted(async () => {
     const s = await api.describeObject(connName.value, refObj.value);
     schema.value = s;
     alterRows.value = (s.columns ?? []).map((c) => ({ original: c, spec: toSpec(c), dropped: false }));
+    alterIndexes.value = (s.indexes ?? []).map((i) => ({ original: i, spec: toIdxSpec(i), dropped: false }));
     engine.value = s.engine ?? "";
     charset.value = s.charset ?? "";
     collation.value = s.collation ?? "";
@@ -184,18 +256,41 @@ function validate(): boolean {
     if (!columns.value.some((c) => c.name.trim())) { error.value = "至少需要一个字段"; return false; }
     const names = columns.value.filter((c) => c.name.trim()).map((c) => c.name.trim());
     if (new Set(names).size !== names.length) { error.value = "字段名不能重复"; return false; }
-  } else if (!changeCount.value) {
-    error.value = "尚未做任何结构变更"; return false;
+    // 索引列是快照：字段改名或删除后旧引用会失效，提前拦住，免得后端报语法错误。
+    const stale = indexRows.value.find((r) => r.columns.some((c) => !columnNames.value.includes(c)));
+    if (stale) {
+      error.value = `索引「${stale.name.trim() || "未命名"}」引用了已删除或改名的字段，请重新选择索引列`;
+      return false;
+    }
+  } else {
+    // 编辑表：索引列同样是名称快照，字段被删除/改名后旧引用会失效。
+    const known = new Set(alterColumnNames.value);
+    const staleExisting = alterIndexes.value.find(
+      (r) => !r.original.primary && !r.dropped && indexChanged(r) && r.spec.columns.some((c) => !known.has(c)),
+    );
+    if (staleExisting) {
+      error.value = `索引「${staleExisting.spec.name.trim() || staleExisting.original.name}」引用了已删除或改名的字段，请重新选择索引列`;
+      return false;
+    }
+    const staleNew = indexRows.value.find((r) => r.columns.some((c) => !known.has(c)));
+    if (staleNew) {
+      error.value = `索引「${staleNew.name.trim() || "未命名"}」引用了已删除或改名的字段，请重新选择索引列`;
+      return false;
+    }
+    if (!changeCount.value) {
+      error.value = "尚未做任何结构变更";
+      return false;
+    }
   }
   return true;
 }
 
 function buildDefinition(): TableDefinition {
   const indexes: IndexSpec[] = indexRows.value
-    .filter((r) => r.name.trim() && r.columns.trim())
+    .filter((r) => r.name.trim() && r.columns.length)
     .map((r) => ({
       name: r.name.trim(),
-      columns: r.columns.split(",").map((s) => s.trim()).filter(Boolean),
+      columns: r.columns,
       unique: r.unique,
     }));
   return {
@@ -241,6 +336,32 @@ function buildChanges(): SchemaChange[] {
       charset: charset.value || undefined,
       collation: collation.value || undefined,
       comment: comment.value || undefined,
+    });
+  }
+  // 已有索引：删除 / 改名 / 改列 / 改唯一。索引没有独立的「修改」动作，
+  // 统一表现为「先删旧索引，再按新定义建」，删除语句排在新增之前。
+  for (const r of alterIndexes.value) {
+    if (r.original.primary) continue;
+    if (r.dropped) {
+      changes.push({ kind: "drop_index", index_name: r.original.name });
+      continue;
+    }
+    if (!indexChanged(r)) continue;
+    changes.push({ kind: "drop_index", index_name: r.original.name });
+    changes.push({
+      kind: "add_index",
+      index: {
+        name: r.spec.name.trim() || r.original.name,
+        columns: [...r.spec.columns],
+        unique: r.spec.unique,
+      },
+    });
+  }
+  for (const r of indexRows.value) {
+    if (!r.name.trim() || !r.columns.length) continue;
+    changes.push({
+      kind: "add_index",
+      index: { name: r.name.trim(), columns: [...r.columns], unique: r.unique },
     });
   }
   return changes;
@@ -289,7 +410,9 @@ async function submit() {
       const s = await api.describeObject(connName.value, refObj.value);
       schema.value = s;
       alterRows.value = (s.columns ?? []).map((c) => ({ original: c, spec: toSpec(c), dropped: false }));
+      alterIndexes.value = (s.indexes ?? []).map((i) => ({ original: i, spec: toIdxSpec(i), dropped: false }));
       addedColumns.value = [];
+      indexRows.value = [];
       includeOptions.value = false;
       preview.value = "";
     }
@@ -368,28 +491,40 @@ function openData() {
               </div>
               <div class="card-body">
                 <div class="scroll table-scroll">
-                  <table class="data-table">
+                  <table class="data-table design-table">
+                    <!-- 列宽交给 colgroup：输入框铺满单元格后，不能再靠输入框自身的宽度定列宽。 -->
+                    <colgroup>
+                      <col style="width: 34px" />
+                      <col />
+                      <col />
+                      <col style="width: 52px" />
+                      <col style="width: 52px" />
+                      <col style="width: 52px" />
+                      <col />
+                      <col />
+                      <col style="width: 40px" />
+                    </colgroup>
                     <thead>
-                      <tr><th style="width: 30px">#</th><th>列名 *</th><th>类型 *</th><th>可空</th><th>主键</th><th>自增</th><th>默认值</th><th>注释</th><th style="width: 36px"></th></tr>
+                      <tr><th class="cell-num">#</th><th>列名 *</th><th>类型 *</th><th class="cell-check">可空</th><th class="cell-check">主键</th><th class="cell-check">自增</th><th>默认值</th><th>注释</th><th></th></tr>
                     </thead>
                     <tbody>
                       <tr v-for="(c, i) in columns" :key="i">
-                        <td class="dim">{{ i + 1 }}</td>
-                        <td><input v-model="c.name" placeholder="id" style="width: 130px" /></td>
+                        <td class="dim cell-pad cell-num">{{ i + 1 }}</td>
+                        <td><input v-model="c.name" placeholder="id" /></td>
                         <td>
-                          <select v-model="c.type" style="width: 150px" @change="onTypePick(c, $event)">
+                          <select v-model="c.type" @change="onTypePick(c, $event)">
                             <optgroup v-for="g in typeGroups" :key="g.label" :label="g.label">
                               <option v-for="t in g.options" :key="t" :value="t">{{ t }}</option>
                             </optgroup>
                             <option :value="CUSTOM_TYPE">自定义类型…</option>
                           </select>
                         </td>
-                        <td style="text-align: center"><input type="checkbox" v-model="c.nullable" /></td>
-                        <td style="text-align: center"><input type="checkbox" v-model="c.primary_key" /></td>
-                        <td style="text-align: center"><input type="checkbox" v-model="c.auto_increment" /></td>
-                        <td><input v-model="c.default" placeholder="NULL" style="width: 100px" /></td>
-                        <td><input v-model="c.comment" placeholder="可选" style="width: 110px" /></td>
-                        <td><button class="btn btn-icon" :disabled="columns.length <= 1" title="删除该字段" @click="columns.splice(i, 1)"><Icon name="close" :size="12" /></button></td>
+                        <td class="cell-check"><input type="checkbox" v-model="c.nullable" /></td>
+                        <td class="cell-check"><input type="checkbox" v-model="c.primary_key" /></td>
+                        <td class="cell-check"><input type="checkbox" v-model="c.auto_increment" /></td>
+                        <td><input v-model="c.default" placeholder="NULL" /></td>
+                        <td><input v-model="c.comment" placeholder="可选" /></td>
+                        <td class="cell-action"><button class="btn btn-icon" :disabled="columns.length <= 1" title="删除该字段" @click="columns.splice(i, 1)"><Icon name="close" :size="12" /></button></td>
                       </tr>
                     </tbody>
                   </table>
@@ -410,58 +545,70 @@ function openData() {
               </div>
               <div class="card-body">
                 <div class="scroll table-scroll">
-                  <table class="data-table">
+                  <table class="data-table design-table">
+                    <colgroup>
+                      <col style="width: 34px" />
+                      <col />
+                      <col />
+                      <col style="width: 52px" />
+                      <col style="width: 52px" />
+                      <col style="width: 52px" />
+                      <col />
+                      <col />
+                      <col style="width: 110px" />
+                      <col style="width: 40px" />
+                    </colgroup>
                     <thead>
                       <tr>
-                        <th style="width: 30px">#</th>
-                        <th>列名 *</th><th>类型 *</th><th>可空</th><th>主键</th><th>自增</th><th>默认值</th><th>注释</th>
-                        <th>状态</th><th style="width: 34px"></th>
+                        <th class="cell-num">#</th>
+                        <th>列名 *</th><th>类型 *</th><th class="cell-check">可空</th><th class="cell-check">主键</th><th class="cell-check">自增</th><th>默认值</th><th>注释</th>
+                        <th>状态</th><th></th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr v-for="(r, i) in alterRows" :key="r.original.name + i" :class="{ 'row-dropped': r.dropped }">
-                        <td class="dim mono" :title="r.original.name">{{ i + 1 }}</td>
-                        <td><input v-model="r.spec.name" :disabled="r.dropped" placeholder="列名" style="width: 130px" /></td>
+                        <td class="dim mono cell-pad cell-num" :title="r.original.name">{{ i + 1 }}</td>
+                        <td><input v-model="r.spec.name" :disabled="r.dropped" placeholder="列名" /></td>
                         <td>
-                          <select v-model="r.spec.type" :disabled="r.dropped" style="width: 150px" @change="onTypePick(r.spec, $event)">
+                          <select v-model="r.spec.type" :disabled="r.dropped" @change="onTypePick(r.spec, $event)">
                             <optgroup v-for="g in typeGroups" :key="g.label" :label="g.label">
                               <option v-for="t in g.options" :key="t" :value="t">{{ t }}</option>
                             </optgroup>
                             <option :value="CUSTOM_TYPE">自定义类型…</option>
                           </select>
                         </td>
-                        <td style="text-align: center"><input type="checkbox" v-model="r.spec.nullable" :disabled="r.dropped" /></td>
-                        <td style="text-align: center"><input type="checkbox" v-model="r.spec.primary_key" :disabled="r.dropped" /></td>
-                        <td style="text-align: center"><input type="checkbox" v-model="r.spec.auto_increment" :disabled="r.dropped" /></td>
-                        <td><input v-model="r.spec.default" :disabled="r.dropped" placeholder="NULL" style="width: 100px" /></td>
-                        <td><input v-model="r.spec.comment" :disabled="r.dropped" placeholder="可选" style="width: 110px" /></td>
-                        <td>
+                        <td class="cell-check"><input type="checkbox" v-model="r.spec.nullable" :disabled="r.dropped" /></td>
+                        <td class="cell-check"><input type="checkbox" v-model="r.spec.primary_key" :disabled="r.dropped" /></td>
+                        <td class="cell-check"><input type="checkbox" v-model="r.spec.auto_increment" :disabled="r.dropped" /></td>
+                        <td><input v-model="r.spec.default" :disabled="r.dropped" placeholder="NULL" /></td>
+                        <td><input v-model="r.spec.comment" :disabled="r.dropped" placeholder="可选" /></td>
+                        <td class="cell-pad">
                           <span class="badge" :class="rowState(r) === 'drop' ? 'badge-danger' : rowState(r) === 'keep' ? '' : 'badge-warn'">{{ stateText(r) }}</span>
                         </td>
-                        <td>
+                        <td class="cell-action">
                           <button class="btn btn-icon" :title="r.dropped ? '取消删除该字段' : '删除该字段'" @click="r.dropped = !r.dropped">
                             <Icon :name="r.dropped ? 'refresh' : 'trash'" :size="12" />
                           </button>
                         </td>
                       </tr>
                       <tr v-for="(c, i) in addedColumns" :key="'new' + i" class="row-added">
-                        <td class="dim">+</td>
-                        <td><input v-model="c.name" placeholder="新字段名" style="width: 130px" /></td>
+                        <td class="dim cell-pad">+</td>
+                        <td><input v-model="c.name" placeholder="新字段名" /></td>
                         <td>
-                          <select v-model="c.type" style="width: 150px" @change="onTypePick(c, $event)">
+                          <select v-model="c.type" @change="onTypePick(c, $event)">
                             <optgroup v-for="g in typeGroups" :key="g.label" :label="g.label">
                               <option v-for="t in g.options" :key="t" :value="t">{{ t }}</option>
                             </optgroup>
                             <option :value="CUSTOM_TYPE">自定义类型…</option>
                           </select>
                         </td>
-                        <td style="text-align: center"><input type="checkbox" v-model="c.nullable" /></td>
-                        <td style="text-align: center"><input type="checkbox" v-model="c.primary_key" /></td>
-                        <td style="text-align: center"><input type="checkbox" v-model="c.auto_increment" /></td>
-                        <td><input v-model="c.default" placeholder="可选" style="width: 100px" /></td>
-                        <td><input v-model="c.comment" placeholder="可选" style="width: 110px" /></td>
-                        <td><span class="badge badge-ok">新增</span></td>
-                        <td><button class="btn btn-icon" title="移除" @click="addedColumns.splice(i, 1)"><Icon name="close" :size="12" /></button></td>
+                        <td class="cell-check"><input type="checkbox" v-model="c.nullable" /></td>
+                        <td class="cell-check"><input type="checkbox" v-model="c.primary_key" /></td>
+                        <td class="cell-check"><input type="checkbox" v-model="c.auto_increment" /></td>
+                        <td><input v-model="c.default" placeholder="可选" /></td>
+                        <td><input v-model="c.comment" placeholder="可选" /></td>
+                        <td class="cell-pad"><span class="badge badge-ok">新增</span></td>
+                        <td class="cell-action"><button class="btn btn-icon" title="移除" @click="addedColumns.splice(i, 1)"><Icon name="close" :size="12" /></button></td>
                       </tr>
                     </tbody>
                   </table>
@@ -474,34 +621,86 @@ function openData() {
 
         <!-- 索引 -->
         <div v-show="activeSub === 'indexes'" class="subpane">
-          <div v-if="!isAlter" class="card">
+          <div class="card">
             <div class="card-head">
-              <Icon name="key" :size="14" /><h4>索引 ({{ indexRows.length }})</h4>
+              <Icon name="key" :size="14" /><h4>索引 ({{ (isAlter ? alterIndexes.length : 0) + indexRows.length }})</h4>
               <span class="grow"></span>
               <button class="btn btn-sm" @click="indexRows.push(newIndexRow())"><Icon name="plus" :size="12" /> 添加索引</button>
             </div>
-            <div class="card-body col" style="gap: 6px">
-              <div v-for="(r, i) in indexRows" :key="i" class="row" style="gap: 6px">
-                <input v-model="r.name" placeholder="索引名，如 idx_email" style="width: 200px" />
-                <input v-model="r.columns" class="grow" placeholder="列名，多个用逗号分隔" />
-                <label class="check-line nowrap"><input type="checkbox" v-model="r.unique" /> 唯一</label>
-                <button class="btn btn-icon" title="删除索引" @click="indexRows.splice(i, 1)"><Icon name="close" :size="12" /></button>
-              </div>
-              <span v-if="!indexRows.length" class="field-hint">暂无索引，可添加普通或唯一索引。</span>
-            </div>
-          </div>
-
-          <div v-else class="card">
-            <div class="card-head"><Icon name="key" :size="14" /><h4>现有索引（只读）</h4></div>
             <div class="card-body">
-              <ul v-if="schema?.indexes?.length" class="index-list">
-                <li v-for="ix in schema.indexes" :key="ix.name">
-                  <span class="mono">{{ ix.name }}</span>
-                  <span class="faint">{{ ix.unique ? "唯一" : "普通" }} · {{ (ix.columns || []).join(", ") }}</span>
-                </li>
-              </ul>
-              <EmptyState v-else :compact="true" icon="key" title="暂无索引" description="该表当前没有定义索引。" />
-              <span class="field-hint">修改表结构的索引管理请使用「结构」页（在表数据/结构页双击进入）。</span>
+              <div v-if="(isAlter && alterIndexes.length) || indexRows.length" class="scroll table-scroll">
+                <table class="data-table design-table idx-grid">
+                  <colgroup>
+                    <col style="width: 34px" />
+                    <col style="width: 26%" />
+                    <col />
+                    <col style="width: 64px" />
+                    <col style="width: 96px" />
+                    <col style="width: 40px" />
+                  </colgroup>
+                  <thead>
+                    <tr><th class="cell-num">#</th><th>索引名</th><th>索引列 *</th><th class="cell-check">唯一</th><th>状态</th><th></th></tr>
+                  </thead>
+                  <tbody>
+                    <!-- 已有索引：改名 / 改列 / 改唯一都直接编辑，主键索引只读 -->
+                    <tr v-for="(r, i) in isAlter ? alterIndexes : []" :key="r.original.name" :class="{ 'row-dropped': r.dropped }">
+                      <td class="dim cell-pad cell-num" :title="r.original.primary ? '主键索引不可编辑' : ''">{{ i + 1 }}</td>
+                      <td :class="r.original.primary ? 'cell-pad mono' : 'mono'">
+                        <input v-if="!r.original.primary" v-model="r.spec.name" :disabled="r.dropped" placeholder="idx_email" />
+                        <template v-else>
+                          <strong>{{ r.original.name }}</strong>
+                          <span class="badge badge-accent" style="margin-left: 6px">PK</span>
+                        </template>
+                      </td>
+                      <td :class="r.original.primary ? 'cell-pad mono' : ''">
+                        <template v-if="r.original.primary">{{ r.original.columns.join(", ") }}</template>
+                        <ColumnPicker
+                          v-else
+                          v-model="r.spec.columns"
+                          :options="alterColumnNames"
+                          :disabled="r.dropped"
+                          placeholder="选择列（可多选）"
+                        />
+                      </td>
+                      <td class="cell-check">
+                        <input v-if="!r.original.primary" type="checkbox" v-model="r.spec.unique" :disabled="r.dropped" />
+                        <span v-else class="badge badge-ok">UNIQUE</span>
+                      </td>
+                      <td class="cell-pad">
+                        <span class="badge" :class="idxState(r) === 'drop' ? 'badge-danger' : idxState(r) === 'keep' ? '' : 'badge-warn'">{{ idxStateText(r) }}</span>
+                      </td>
+                      <td class="cell-action">
+                        <button
+                          v-if="!r.original.primary"
+                          class="btn btn-icon"
+                          :title="r.dropped ? '取消删除该索引' : '删除该索引'"
+                          @click="toggleDropIndex(r)"
+                        >
+                          <Icon :name="r.dropped ? 'refresh' : 'trash'" :size="12" />
+                        </button>
+                      </td>
+                    </tr>
+                    <!-- 本次新增的索引 -->
+                    <tr v-for="(r, i) in indexRows" :key="'new' + i" class="row-added">
+                      <td class="dim cell-pad cell-num">{{ isAlter ? alterIndexes.length + i + 1 : i + 1 }}</td>
+                      <td><input v-model="r.name" placeholder="idx_email" /></td>
+                      <td>
+                        <ColumnPicker v-model="r.columns" :options="isAlter ? alterColumnNames : columnNames" placeholder="选择列（可多选）" />
+                      </td>
+                      <td class="cell-check"><input type="checkbox" v-model="r.unique" /></td>
+                      <td class="cell-pad"><span class="badge badge-ok">新增</span></td>
+                      <td class="cell-action"><button class="btn btn-icon" title="删除索引" @click="indexRows.splice(i, 1)"><Icon name="close" :size="12" /></button></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <span class="field-hint">
+                <template v-if="(isAlter && alterIndexes.length) || indexRows.length">
+                  索引列从「字段」中已定义的列选择，多选顺序即索引列顺序；勾选「唯一」生成 UNIQUE 索引。
+                  <template v-if="isAlter">修改已有索引会生成「先删后建」的 DDL，可在下方预览确认。</template>
+                </template>
+                <template v-else>暂无索引，可添加普通或唯一索引。</template>
+              </span>
             </div>
           </div>
         </div>
@@ -559,9 +758,11 @@ function openData() {
 .page-body > .card, .subpane > .card { flex-shrink: 0; }
 .subpane { display: flex; flex-direction: column; gap: 10px; }
 .table-scroll { border: 1px solid var(--border); border-radius: var(--radius-sm); min-width: 0; }
-.table-scroll input, .table-scroll select { padding: 3px 6px; font-size: 11px; }
+/* 字段/索引表格的输入框铺满单元格：通用规则在 style.css 的 .design-table，这里只定最小宽度，
+   窄面板下横向滚动而不是把列压扁。 */
+.design-table { min-width: 740px; }
+/* 索引表行高取齐：只读行（主键索引）只有徽标，编辑行有输入框/多选控件。 */
+.idx-grid tbody tr { height: 32px; }
 .row-dropped td { opacity: .5; text-decoration: line-through; }
-.index-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.index-list li { display: flex; align-items: center; gap: 10px; font-size: 12px; }
 .ddl-preview { white-space: pre-wrap; font-size: 11px; line-height: 1.6; margin: 0; max-height: 220px; overflow: auto; }
 </style>

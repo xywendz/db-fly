@@ -145,10 +145,14 @@ func (e *schemaEditor) AlterTableScript(_ context.Context, ref domain.ObjectRef,
 		return domain.Script{}, err
 	}
 	var (
-		clauses   []string
-		rollbacks []string
-		warnings  []string
+		clauses     []string
+		dropClauses []string
+		rollbacks   []string
+		warnings    []string
 	)
+	// 同一条变更集里「先删后建」的同名索引必须拆成两条 ALTER：
+	// MySQL 在单条 ALTER 中删除并新增同名索引会报 Duplicate key name。
+	recreated := recreatedIndexes(changes)
 	for _, ch := range changes {
 		switch ch.Kind {
 		case domain.ChangeAddColumn:
@@ -213,7 +217,11 @@ func (e *schemaEditor) AlterTableScript(_ context.Context, ref domain.ObjectRef,
 			if err != nil {
 				return domain.Script{}, err
 			}
-			clauses = append(clauses, "DROP INDEX "+name)
+			if recreated[strings.ToLower(strings.TrimSpace(ch.IndexName))] {
+				dropClauses = append(dropClauses, "DROP INDEX "+name)
+			} else {
+				clauses = append(clauses, "DROP INDEX "+name)
+			}
 			warnings = append(warnings, fmt.Sprintf("删除索引 %s 需人工恢复定义。", ch.IndexName))
 
 		case domain.ChangeTableOptions:
@@ -232,17 +240,50 @@ func (e *schemaEditor) AlterTableScript(_ context.Context, ref domain.ObjectRef,
 				"MySQL 不支持变更类型 %q", ch.Kind)
 		}
 	}
-	if len(clauses) == 0 {
+	if len(clauses) == 0 && len(dropClauses) == 0 {
 		return domain.Script{}, nil
 	}
 	for i, j := 0, len(rollbacks)-1; i < j; i, j = i+1, j-1 {
 		rollbacks[i], rollbacks[j] = rollbacks[j], rollbacks[i]
 	}
+	var statements []string
+	if len(dropClauses) > 0 {
+		statements = append(statements, "ALTER TABLE "+qualified+"\n  "+strings.Join(dropClauses, ",\n  "))
+	}
+	if len(clauses) > 0 {
+		statements = append(statements, "ALTER TABLE "+qualified+"\n  "+strings.Join(clauses, ",\n  "))
+	}
 	return domain.Script{
-		Statements: []string{"ALTER TABLE " + qualified + "\n  " + strings.Join(clauses, ",\n  ")},
+		Statements: statements,
 		Rollback:   rollbacks,
 		Warnings:   warnings,
 	}, nil
+}
+
+// recreatedIndexes 找出同一次变更集中「先删后建」的索引名（统一小写比较）。
+// 这类索引无法在同一条 ALTER 里完成，需要调用方拆成两条语句。
+func recreatedIndexes(changes []domain.SchemaChange) map[string]bool {
+	dropped := map[string]bool{}
+	added := map[string]bool{}
+	for _, ch := range changes {
+		switch ch.Kind {
+		case domain.ChangeDropIndex:
+			if name := strings.ToLower(strings.TrimSpace(ch.IndexName)); name != "" {
+				dropped[name] = true
+			}
+		case domain.ChangeAddIndex:
+			if name := strings.ToLower(strings.TrimSpace(ch.Index.Name)); name != "" {
+				added[name] = true
+			}
+		}
+	}
+	out := map[string]bool{}
+	for name := range dropped {
+		if added[name] {
+			out[name] = true
+		}
+	}
+	return out
 }
 
 // renameTableScript 生成 RENAME TABLE 语句与改回原名的回滚脚本。

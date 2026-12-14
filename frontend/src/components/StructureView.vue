@@ -14,6 +14,7 @@ import type {
 } from "@/types/domain";
 import { COMMON_TYPES, CUSTOM_TYPE } from "@/config/columnTypes";
 import Icon from "./ui/Icon.vue";
+import ColumnPicker from "./ui/ColumnPicker.vue";
 import EmptyState from "./ui/EmptyState.vue";
 
 const props = defineProps<{ tab: Tab }>();
@@ -25,13 +26,19 @@ interface ColRow {
   spec: ColumnSpec;
   state: "keep" | "modify" | "rename" | "drop";
 }
+/**
+ * 已有索引行：spec 是可编辑副本，与原定义比较决定是否产生变更。
+ * 主键索引（primary）不参与编辑 —— MySQL 的 DROP INDEX 删不掉主键，必须用 DROP PRIMARY KEY，
+ * 各数据库语法差异太大，这里只做只读展示。
+ */
 interface IdxRow {
   original: IndexInfo;
-  state: "keep" | "drop";
+  spec: IndexSpec;
+  dropped: boolean;
 }
 interface NewIdx {
   name: string;
-  columns: string;
+  columns: string[];
   unique: boolean;
 }
 type EditField = "name" | "type" | "default" | "comment";
@@ -65,8 +72,33 @@ function toSpec(c: ColumnInfo): ColumnSpec {
   };
 }
 function newIdx(): NewIdx {
-  return { name: "", columns: "", unique: false };
+  return { name: "", columns: [], unique: false };
 }
+function toIdxSpec(i: IndexInfo): IndexSpec {
+  return { name: i.name, columns: [...(i.columns ?? [])], unique: !!i.unique };
+}
+
+/** 索引列下拉的候选：现有字段（排除待删除的）+ 本次新增的字段。 */
+const columnOptions = computed(() => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const r of colRows.value) {
+    if (r.state === "drop") continue;
+    const name = r.spec.name.trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  for (const c of newColumns.value) {
+    const name = c.name.trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+});
 
 const typeOptions = computed(() => {
   const list = [...COMMON_TYPES];
@@ -86,7 +118,7 @@ const typeGroups = computed(() => {
 
 function resetChanges(s: TableSchema | null) {
   colRows.value = (s?.columns ?? []).map((c) => ({ original: c, spec: toSpec(c), state: "keep" }));
-  indexRows.value = (s?.indexes ?? []).map((i) => ({ original: i, state: "keep" }));
+  indexRows.value = (s?.indexes ?? []).map((i) => ({ original: i, spec: toIdxSpec(i), dropped: false }));
   newColumns.value = [];
   newIndexes.value = [];
   editing.value = null;
@@ -176,7 +208,25 @@ function toggleDropColumn(r: ColRow) {
   editing.value = null;
 }
 function toggleDropIndex(r: IdxRow) {
-  r.state = r.state === "drop" ? "keep" : "drop";
+  if (r.original.primary) return;
+  r.dropped = !r.dropped;
+}
+function indexChanged(r: IdxRow) {
+  const o = toIdxSpec(r.original);
+  return (
+    r.spec.name.trim() !== o.name ||
+    !!r.spec.unique !== !!o.unique ||
+    r.spec.columns.join(",") !== o.columns.join(",")
+  );
+}
+function indexState(r: IdxRow): "keep" | "modify" | "rename" | "drop" {
+  if (r.dropped) return "drop";
+  if (!indexChanged(r)) return "keep";
+  return r.spec.name.trim() !== r.original.name ? "rename" : "modify";
+}
+function indexStateLabel(r: IdxRow) {
+  const s = indexState(r);
+  return s === "keep" ? "—" : s === "drop" ? "删除" : s === "rename" ? "重命名" : "修改";
 }
 function stateLabel(s: ColRow["state"]) {
   return s === "keep" ? "—" : s === "drop" ? "删除" : s === "rename" ? "重命名" : "修改";
@@ -222,12 +272,27 @@ function buildChanges(): SchemaChange[] {
     });
   }
   for (const r of indexRows.value) {
-    if (r.state === "drop") changes.push({ kind: "drop_index", index_name: r.original.name });
+    if (r.original.primary) continue;
+    if (r.dropped) {
+      changes.push({ kind: "drop_index", index_name: r.original.name });
+      continue;
+    }
+    if (!indexChanged(r)) continue;
+    // 索引没有独立的「修改」动作：改名/改列/改唯一都表现为「先删旧索引，再按新定义建」。
+    // 删除语句一定排在新增之前，PostgreSQL 等逐条执行的方言也能正确处理同名重建。
+    changes.push({ kind: "drop_index", index_name: r.original.name });
+    changes.push({
+      kind: "add_index",
+      index: {
+        name: r.spec.name.trim() || r.original.name,
+        columns: [...r.spec.columns],
+        unique: r.spec.unique,
+      },
+    });
   }
   for (const i of newIndexes.value) {
-    const cols = i.columns.split(",").map((s) => s.trim()).filter(Boolean);
-    if (!i.name.trim() || !cols.length) continue;
-    const spec: IndexSpec = { name: i.name.trim(), columns: cols, unique: i.unique };
+    if (!i.name.trim() || !i.columns.length) continue;
+    const spec: IndexSpec = { name: i.name.trim(), columns: i.columns, unique: i.unique };
     changes.push({ kind: "add_index", index: spec });
   }
   return changes;
@@ -236,7 +301,32 @@ const changeCount = computed(() => buildChanges().length);
 // 把待应用变更标记到页签上，关闭页签时据此弹窗提示。
 watch(changeCount, (n) => { if (props.tab) props.tab.dirty = n > 0; }, { immediate: true });
 
+/**
+ * 索引列是名称快照：字段被删除或改名后旧引用会失效，生成的 DDL 必然报错。
+ * 在预览前统一拦截，比让用户对着数据库错误信息猜要友好得多。
+ */
+function staleIndexMessage(): string | null {
+  const known = new Set(columnOptions.value);
+  const check = (label: string, cols: string[]) => {
+    const missing = cols.filter((c) => !known.has(c));
+    return missing.length ? `索引「${label}」引用了不存在的字段：${missing.join("、")}，请重新选择索引列` : null;
+  };
+  for (const r of indexRows.value) {
+    if (r.original.primary || r.dropped || !indexChanged(r)) continue;
+    const msg = check(r.spec.name.trim() || r.original.name, r.spec.columns);
+    if (msg) return msg;
+  }
+  for (const i of newIndexes.value) {
+    if (!i.name.trim() || !i.columns.length) continue;
+    const msg = check(i.name.trim(), i.columns);
+    if (msg) return msg;
+  }
+  return null;
+}
+
 async function preview() {
+  const stale = staleIndexMessage();
+  if (stale) { error.value = stale; store.setStatus(stale, "warn"); return; }
   const changes = buildChanges();
   if (!changes.length) { store.setStatus("暂无结构变更", "warn"); return; }
   busy.value = true;
@@ -257,6 +347,8 @@ async function preview() {
 
 async function apply() {
   if (!changeCount.value) return;
+  const stale = staleIndexMessage();
+  if (stale) { error.value = stale; store.setStatus(stale, "warn"); return; }
   let script = previewScript.value;
   if (!script?.statements.length) {
     await preview();
@@ -431,19 +523,36 @@ async function rename() {
             <span class="faint" style="font-size: 11px">双击单元格可就地修改；字段类型用下拉框选择，布尔列双击切换</span>
           </div>
           <div class="scroll sv-table">
-            <table class="data-table">
+            <!--
+              固定列宽 + 零内边距单元格：双击后就地编辑的输入框正好等于单元格大小。
+              之前用 table-layout: auto，输入框自带的固有宽度（约 175px）会反过来把列撑宽，
+              于是双击时整张表都跟着「变长」。
+            -->
+            <table class="data-table design-table sv-col-table">
+              <colgroup>
+                <col style="width: 44px" />
+                <col style="width: 17%" />
+                <col style="width: 18%" />
+                <col style="width: 58px" />
+                <col style="width: 58px" />
+                <col style="width: 58px" />
+                <col style="width: 15%" />
+                <col style="width: 19%" />
+                <col style="width: 96px" />
+                <col style="width: 40px" />
+              </colgroup>
               <thead>
-                <tr><th>#</th><th>列名</th><th>类型</th><th>可空</th><th>主键</th><th>自增</th><th>默认值</th><th>注释</th><th>状态</th><th style="width: 34px"></th></tr>
+                <tr><th class="cell-num">#</th><th>列名</th><th>类型</th><th class="cell-check">可空</th><th class="cell-check">主键</th><th class="cell-check">自增</th><th>默认值</th><th>注释</th><th>状态</th><th></th></tr>
               </thead>
               <tbody>
                 <tr v-for="(r, i) in colRows" :key="r.original.name + i" :class="{ 'row-dropped': r.state === 'drop' }">
-                  <td class="num">{{ r.original.position }}</td>
-                  <td class="editable-cell" title="双击修改列名" @dblclick="startEdit(i, 'name')">
-                    <input v-if="isEditing(i, 'name')" v-model="r.spec.name" v-focus class="cell-input" @blur="finishEdit(r)" @keydown.enter="finishEdit(r)" />
+                  <td class="dim mono cell-pad cell-num">{{ r.original.position }}</td>
+                  <td class="editable-cell" :class="isEditing(i, 'name') ? 'cell-edit' : 'cell-pad'" title="双击修改列名" @dblclick="startEdit(i, 'name')">
+                    <input v-if="isEditing(i, 'name')" v-model="r.spec.name" v-focus @blur="finishEdit(r)" @keydown.enter="finishEdit(r)" />
                     <span v-else class="mono"><strong>{{ r.spec.name }}</strong></span>
                   </td>
-                  <td class="editable-cell" title="双击选择字段类型" @dblclick="startEdit(i, 'type')">
-                    <select v-if="isEditing(i, 'type')" v-model="r.spec.type" v-focus class="cell-input" @change="onTypeChange(r, $event)" @blur="finishEdit(r)">
+                  <td class="editable-cell" :class="isEditing(i, 'type') ? 'cell-edit' : 'cell-pad'" title="双击选择字段类型" @dblclick="startEdit(i, 'type')">
+                    <select v-if="isEditing(i, 'type')" v-model="r.spec.type" v-focus @change="onTypeChange(r, $event)" @blur="finishEdit(r)">
                       <optgroup v-for="g in typeGroups" :key="g.label" :label="g.label">
                         <option v-for="t in g.options" :key="t" :value="t">{{ t }}</option>
                       </optgroup>
@@ -451,27 +560,27 @@ async function rename() {
                     </select>
                     <span v-else class="mono">{{ r.spec.type }}</span>
                   </td>
-                  <td class="editable-cell" title="双击切换" @dblclick="toggleBool(r, 'nullable')">
+                  <td class="cell-pad cell-check" title="双击切换" @dblclick="toggleBool(r, 'nullable')">
                     <span class="badge" :class="r.spec.nullable ? '' : 'badge-accent'">{{ r.spec.nullable ? "YES" : "NO" }}</span>
                   </td>
-                  <td class="editable-cell" title="双击切换" @dblclick="toggleBool(r, 'primary_key')">
+                  <td class="cell-pad cell-check" title="双击切换" @dblclick="toggleBool(r, 'primary_key')">
                     <span v-if="r.spec.primary_key" class="badge badge-accent">PK</span>
                     <span v-else class="dim">—</span>
                   </td>
-                  <td class="editable-cell" title="双击切换" @dblclick="toggleBool(r, 'auto_increment')">
+                  <td class="cell-pad cell-check" title="双击切换" @dblclick="toggleBool(r, 'auto_increment')">
                     <span v-if="r.spec.auto_increment" class="badge badge-info">AUTO</span>
                     <span v-else class="dim">—</span>
                   </td>
-                  <td class="editable-cell" title="双击修改默认值" @dblclick="startEdit(i, 'default')">
-                    <input v-if="isEditing(i, 'default')" v-model="r.spec.default" v-focus class="cell-input" placeholder="留空 / NULL" @blur="finishEdit(r)" @keydown.enter="finishEdit(r)" />
+                  <td class="editable-cell" :class="isEditing(i, 'default') ? 'cell-edit' : 'cell-pad'" title="双击修改默认值" @dblclick="startEdit(i, 'default')">
+                    <input v-if="isEditing(i, 'default')" v-model="r.spec.default" v-focus placeholder="留空 / NULL" @blur="finishEdit(r)" @keydown.enter="finishEdit(r)" />
                     <span v-else class="dim mono">{{ r.spec.default || "—" }}</span>
                   </td>
-                  <td class="editable-cell" title="双击修改注释" @dblclick="startEdit(i, 'comment')">
-                    <input v-if="isEditing(i, 'comment')" v-model="r.spec.comment" v-focus class="cell-input" placeholder="可选" @blur="finishEdit(r)" @keydown.enter="finishEdit(r)" />
+                  <td class="editable-cell" :class="isEditing(i, 'comment') ? 'cell-edit' : 'cell-pad'" title="双击修改注释" @dblclick="startEdit(i, 'comment')">
+                    <input v-if="isEditing(i, 'comment')" v-model="r.spec.comment" v-focus placeholder="可选" @blur="finishEdit(r)" @keydown.enter="finishEdit(r)" />
                     <span v-else class="dim">{{ r.spec.comment || "—" }}</span>
                   </td>
-                  <td><span class="badge" :class="r.state === 'drop' ? 'badge-danger' : r.state === 'keep' ? '' : 'badge-warn'">{{ stateLabel(r.state) }}</span></td>
-                  <td>
+                  <td class="cell-pad"><span class="badge" :class="r.state === 'drop' ? 'badge-danger' : r.state === 'keep' ? '' : 'badge-warn'">{{ stateLabel(r.state) }}</span></td>
+                  <td class="cell-action">
                     <button class="btn btn-icon" :title="r.state === 'drop' ? '取消删除该字段' : '删除该字段'" @click="toggleDropColumn(r)">
                       <Icon :name="r.state === 'drop' ? 'refresh' : 'trash'" :size="12" />
                     </button>
@@ -486,33 +595,70 @@ async function rename() {
         <template v-else-if="tab === 'indexes'">
           <div class="row sv-tools">
             <button class="btn btn-sm" @click="addIndex"><Icon name="plus" :size="12" /> 新增索引</button>
-            <span class="faint" style="font-size: 11px">索引列用逗号分隔；已有索引可标记删除</span>
+            <span class="faint" style="font-size: 11px">索引名 / 索引列 / 唯一 都可直接改；索引列从字段下拉选择，多选顺序即索引列顺序</span>
           </div>
           <div class="scroll sv-table">
-            <table class="data-table">
-              <thead><tr><th>索引名</th><th>列</th><th>唯一</th><th>主键</th><th>类型</th><th>状态</th><th style="width: 34px"></th></tr></thead>
+            <table class="data-table design-table idx-table">
+              <colgroup>
+                <col style="width: 26%" />
+                <col />
+                <col style="width: 76px" />
+                <col style="width: 88px" />
+                <col style="width: 72px" />
+                <col style="width: 76px" />
+                <col style="width: 40px" />
+              </colgroup>
+              <thead><tr><th>索引名</th><th>列</th><th class="cell-check">唯一</th><th class="cell-check">主键</th><th>类型</th><th class="cell-check">状态</th><th></th></tr></thead>
               <tbody>
-                <tr v-for="r in indexRows" :key="r.original.name" :class="{ 'row-dropped': r.state === 'drop' }">
-                  <td class="mono"><strong>{{ r.original.name }}</strong></td>
-                  <td class="mono">{{ r.original.columns.join(", ") }}</td>
-                  <td><span v-if="r.original.unique" class="badge badge-ok">UNIQUE</span></td>
-                  <td><span v-if="r.original.primary" class="badge badge-accent">PRIMARY</span></td>
-                  <td class="dim">{{ r.original.index_type || "—" }}</td>
-                  <td><span class="badge" :class="r.state === 'drop' ? 'badge-danger' : ''">{{ r.state === "drop" ? "删除" : "—" }}</span></td>
-                  <td>
-                    <button class="btn btn-icon" :title="r.state === 'drop' ? '取消删除' : '删除该索引'" @click="toggleDropIndex(r)">
-                      <Icon :name="r.state === 'drop' ? 'refresh' : 'trash'" :size="12" />
+                <tr v-for="r in indexRows" :key="r.original.name" :class="{ 'row-dropped': r.dropped }">
+                  <!-- 主键索引只读：DROP INDEX 删不掉主键，各数据库语法差异也大。 -->
+                  <td :class="r.original.primary ? 'mono cell-pad' : 'mono'">
+                    <input v-if="!r.original.primary" v-model="r.spec.name" :disabled="r.dropped" placeholder="idx_xxx" />
+                    <strong v-else>{{ r.original.name }}</strong>
+                  </td>
+                  <td :class="r.original.primary ? 'mono cell-pad' : ''">
+                    <template v-if="r.original.primary">{{ r.original.columns.join(", ") }}</template>
+                    <ColumnPicker
+                      v-else
+                      v-model="r.spec.columns"
+                      :options="columnOptions"
+                      :disabled="r.dropped"
+                      placeholder="选择列（可多选）"
+                    />
+                  </td>
+                  <td class="cell-check">
+                    <input v-if="!r.original.primary" type="checkbox" v-model="r.spec.unique" :disabled="r.dropped" />
+                    <span v-else class="badge badge-ok">UNIQUE</span>
+                  </td>
+                  <td class="cell-check">
+                    <span v-if="r.original.primary" class="badge badge-accent">PRIMARY</span>
+                    <span v-else class="dim">—</span>
+                  </td>
+                  <td class="dim cell-pad">{{ r.original.index_type || "—" }}</td>
+                  <td class="cell-check">
+                    <span class="badge" :class="indexState(r) === 'drop' ? 'badge-danger' : indexState(r) === 'keep' ? '' : 'badge-warn'">{{ indexStateLabel(r) }}</span>
+                  </td>
+                  <td class="cell-action">
+                    <button
+                      v-if="!r.original.primary"
+                      class="btn btn-icon"
+                      :title="r.dropped ? '取消删除' : '删除该索引'"
+                      @click="toggleDropIndex(r)"
+                    >
+                      <Icon :name="r.dropped ? 'refresh' : 'trash'" :size="12" />
                     </button>
                   </td>
                 </tr>
                 <tr v-for="(i, n) in newIndexes" :key="'ni' + n" class="row-added">
-                  <td><input v-model="i.name" class="cell-input" placeholder="idx_xxx" /></td>
-                  <td><input v-model="i.columns" class="cell-input" placeholder="col1, col2" /></td>
-                  <td><input type="checkbox" v-model="i.unique" /></td>
-                  <td class="dim">—</td>
-                  <td class="dim">—</td>
-                  <td><span class="badge badge-ok">新增</span></td>
-                  <td><button class="btn btn-icon" title="移除" @click="newIndexes.splice(n, 1)"><Icon name="close" :size="12" /></button></td>
+                  <td><input v-model="i.name" placeholder="idx_xxx" /></td>
+                  <td>
+                    <ColumnPicker v-model="i.columns" :options="columnOptions" placeholder="选择列（可多选）" />
+                  </td>
+                  <td class="cell-check"><input type="checkbox" v-model="i.unique" /></td>
+                  <td class="cell-check dim">—</td>
+                  <td class="cell-pad dim">—</td>
+                  <td class="cell-check"><span class="badge badge-ok">新增</span></td>
+                  <td class="cell-action"><button class="btn btn-icon" title="移除" @click="newIndexes.splice(n, 1)"><Icon name="close" :size="12" /></button></td>
                 </tr>
               </tbody>
             </table>
@@ -578,7 +724,22 @@ async function rename() {
 .sv-table { border-top: 1px solid var(--border); min-width: 0; }
 .editable-cell { cursor: text; }
 .editable-cell:hover { background: var(--accent-soft); }
-.cell-input { width: 100%; min-width: 0; padding: 3px 6px; font-size: 11px; }
+/* 字段表：固定列宽（colgroup）+ 就地编辑。
+   列宽不再由内容决定，双击编辑时整张表不会跟着「变长」。 */
+.sv-col-table { min-width: 880px; }
+.sv-col-table td.cell-pad { padding: 5px 8px; line-height: 18px; }
+/* 进入编辑态的单元格：输入框绝对定位铺满整个单元格。
+   行高由同一行的徽标单元格撑起（约 34px），输入框若留在文档流里会矮一截，
+   绝对定位后与单元格严丝合缝，且单元格尺寸不随编辑状态变化。 */
+.sv-col-table td.cell-edit { position: relative; padding: 0; }
+.sv-col-table td.cell-edit > input,
+.sv-col-table td.cell-edit > select { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* 索引表：输入框铺满单元格（通用规则见 style.css 的 .design-table），
+   窄面板下横向滚动而不是把列压扁。 */
+.idx-table { min-width: 640px; }
+/* 行高取齐：只读行（主键索引）只有徽标，编辑行有输入框/多选控件，
+   不锁定最小行高时两类行会差几像素。 */
+.idx-table tbody tr { height: 32px; }
 .row-dropped td { opacity: .55; text-decoration: line-through; }
 .row-added { background: var(--accent-soft); }
 .change-panel { flex-shrink: 0; max-height: 220px; overflow: auto; border: 1px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; background: var(--surface-2); }

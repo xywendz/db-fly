@@ -200,32 +200,57 @@ function toggleGroup(name: string) {
   persistGroupOpen();
 }
 
-/** 树行：分组行只有 group，连接行只有 conn；inGroup 决定连接是否缩进在分组内。 */
+/**
+ * 树行：分组标题 / 空分组占位 / 连接三种形态。
+ * 连接与分组是平级节点：分组只是一个可折叠的组织单元，未分组的连接直接排在同一层，
+ * 不额外套「未分组」标题（多一层标题反而会把平级关系画成父子关系）。
+ * inGroup 决定连接是否缩进在分组内，lastInGroup 用于收束分组引导线。
+ */
+type TreeRowKind = "group" | "group-empty" | "conn";
+
 interface TreeRow {
+  kind: TreeRowKind;
   key: string;
   group?: string;
   conn?: ConnectionConfig;
+  /** 分组标题右侧的连接数。 */
+  count?: number;
   inGroup?: boolean;
+  lastInGroup?: boolean;
 }
 
 /**
- * 把「分组 → 组内连接 → 未分组连接」摊平为一个有序行列表。
+ * 把「分组 → 组内连接」与根层级连接摊平为一个有序行列表。
  * 单模板同时渲染分组行与连接行，避免连接子树（库/对象）在分组内外维护两份副本。
- * 未分组连接直接出现在根层级，不套"未分组"节点。
+ * 分组先排，未分组连接紧随其后，全部落在根层级（与分组平级）。
  */
 const rows = computed<TreeRow[]>(() => {
   const out: TreeRow[] = [];
   if (q.value) {
     // 搜索时忽略分组层级：命中的连接扁平展示（与"搜索即全展开"的既有行为一致）。
-    for (const c of visibleConns()) out.push({ key: `c:${c.name}`, conn: c });
+    for (const c of visibleConns()) out.push({ kind: "conn", key: `c:${c.name}`, conn: c });
     return out;
   }
   for (const g of store.groups) {
-    out.push({ key: `g:${g}`, group: g });
+    const conns = store.connsOf(g);
+    out.push({ kind: "group", key: `g:${g}`, group: g, count: conns.length });
     if (!groupOpen(g)) continue;
-    for (const c of store.connsOf(g)) out.push({ key: `c:${c.name}`, conn: c, inGroup: true });
+    // 空分组给一条虚线占位，否则折叠态与空态看起来完全一样。
+    if (!conns.length) {
+      out.push({ kind: "group-empty", key: `ge:${g}`, group: g });
+      continue;
+    }
+    conns.forEach((c, i) =>
+      out.push({
+        kind: "conn",
+        key: `c:${c.name}`,
+        conn: c,
+        inGroup: true,
+        lastInGroup: i === conns.length - 1,
+      }),
+    );
   }
-  for (const c of store.ungroupedConns) out.push({ key: `c:${c.name}`, conn: c });
+  for (const c of store.ungroupedConns) out.push({ kind: "conn", key: `c:${c.name}`, conn: c });
   return out;
 });
 
@@ -1147,36 +1172,53 @@ function objIcon(o: ObjectInfo) {
       @dragover.prevent="onRootDragOver"
       @drop.prevent="onRootDrop"
     >
-      <template v-for="{ group, conn: c, inGroup } in rows" :key="group ? `g:${group}` : `c:${c?.name}`">
-        <!-- 分组节点：连接数徽标；把连接拖到分组节点上即移入该分组 -->
+      <template
+        v-for="({ kind, group, conn: c, inGroup, lastInGroup, count, key }) in rows"
+        :key="key"
+      >
+        <!--
+          分组标题：整行是一条"分组带"（底色 + 主题色文件夹 + 加粗名称 + 连接数），
+          与透明底的连接行在色彩与字重上拉开层级，一眼能看出分组边界。
+          把连接拖到这一行上即移入该分组。
+        -->
         <div
-          v-if="group"
+          v-if="kind === 'group' && group"
           class="tree-node group"
           :class="{ selected: selectedKey === `g:${group}`, 'drop-target': dropGroup === group }"
+          :title="`分组：${group} · 拖拽连接到此移入`"
           @click="toggleGroup(group)"
           @contextmenu.prevent="menuGroup($event, group)"
           @dragover.stop.prevent="onGroupDragOver($event, group)"
           @drop.stop.prevent="onGroupDrop($event, group)"
         >
-          <span class="caret">{{ groupOpen(group) ? "▾" : "▸" }}</span>
-          <Icon name="folder" :size="14" style="color: var(--accent-hover)" />
-          <span class="label" :title="group">{{ group }}</span>
+          <span class="caret group-caret">{{ groupOpen(group) ? "▾" : "▸" }}</span>
+          <Icon name="folder" :size="14" class="group-folder" />
+          <span class="label group-name">{{ group }}</span>
+          <span class="group-count">{{ count }}</span>
           <span class="node-actions">
             <button class="btn-icon" style="width: 20px; height: 20px" title="在此分组新建连接" @click.stop="emit('edit-conn', null, group)">
               <Icon name="plus" :size="13" />
             </button>
-            <button class="btn-icon" style="width: 20px; height: 20px" title="更多操作" @click.stop="menuGroup($event, group)">
+            <button class="btn-icon group-more" style="width: 20px; height: 20px" title="分组操作" @click.stop="menuGroup($event, group)">
               <Icon name="more" :size="13" />
             </button>
           </span>
-          <span class="count-badge">{{ store.connsOf(group).length }}</span>
         </div>
 
-        <!-- 连接节点：分组内缩进一层；未分组连接直接显示在根层级（不套"未分组"节点） -->
+        <!-- 空分组：虚线占位明说"这里能放连接"，与折叠态区分开。 -->
+        <div v-else-if="kind === 'group-empty'" class="tree-group-empty">
+          空分组 · 拖入连接
+        </div>
+
+        <!-- 连接节点：分组内缩进一层并用引导线连回分组标题；未分组连接与分组平级，直接在根层级 -->
         <template v-else-if="c">
           <div
             class="tree-node"
-            :class="{ selected: selectedKey === `c:${c.name}` || store.activeConn === c.name, 'in-group': inGroup }"
+            :class="{
+              selected: selectedKey === `c:${c.name}` || store.activeConn === c.name,
+              'in-group': inGroup,
+              'last-in-group': lastInGroup,
+            }"
             draggable="true"
             @click="toggleConn(c)"
             @contextmenu.prevent="menuConn($event, c)"
@@ -1207,7 +1249,8 @@ function objIcon(o: ObjectInfo) {
             <span class="badge" :class="kindBadge[c.kind]">{{ c.kind }}</span>
           </div>
 
-          <div v-if="connOpen(c.name)" class="tree-children">
+          <!-- 组内连接的库/对象子树跟随连接右移，保持「分组 → 连接 → 库」层级一致。 -->
+          <div v-if="connOpen(c.name)" class="tree-children" :class="{ 'in-group': inGroup }">
             <div v-if="loadingConns[c.name]" class="loading-line" style="padding: 4px 8px">
               <span class="spinner"></span> 正在读取数据库…
             </div>
@@ -1348,11 +1391,75 @@ function objIcon(o: ObjectInfo) {
 .tree-list { flex: 1; min-height: 0; padding: 5px; }
 .tree-foot { padding: 5px 9px; border-top: 1px solid var(--border); font-size: 10px; flex-shrink: 0; }
 .obj .label { font-size: 12px; }
-/* 分组节点：与库节点的黄色文件夹区分，分组用主题色并加粗，作为根层级的组织单元。 */
-.tree-node.group .label { font-weight: 600; }
-/* 分组内连接缩进一层，与「分组 → 连接 → 库」的层级关系一致。
-   缩进取 18px：既能看出层级，又尽量少占用名称空间（窄侧栏下名称不易被截断）。 */
-.tree-node.in-group { padding-left: 18px; }
+
+/* ---------- 分组 ---------- */
+/*
+ * 分组标题是一条"分组带"：底色 + 主题色文件夹 + 加粗名称 + 连接数。
+ * 连接行保持透明底，两者在色彩与字重上拉开层级 —— 折叠态的分组也不会
+ * 和连接行长得一样，这是"分组看不出来"的主因。
+ */
+.tree-node.group {
+  gap: 6px;
+  min-height: 30px;
+  margin: 8px 0 3px;
+  padding: 0 4px 0 8px;
+  background: var(--surface-2);
+  /* 左侧 2px 主题色竖条：即使底色在深色主题里对比度有限，
+     分组也有一条稳定的"这是分区标题"的标记。 */
+  box-shadow: inset 2px 0 0 0 var(--accent);
+  border-radius: var(--radius-sm);
+}
+.tree-node.group:hover { background: var(--surface-3); }
+.tree-node.group.selected { background: var(--accent-soft); }
+/* 第一组紧贴列表顶部，避免顶部出现一段空洞。 */
+.tree-list > .tree-node.group:first-child { margin-top: 0; }
+
+.group-caret { font-size: 10px; }
+.group-folder { color: var(--accent-hover); }
+/* 分组名比连接名更重（700 对 400），层级靠字重而不是字号，窄侧栏也不易截断。 */
+.group-name { font-size: var(--fs-sm); font-weight: 700; letter-spacing: .01em; }
+/* 连接数用纯数字而不是药丸徽标：徽标留给库/表的对象计数，避免同一视觉语言指两件事。 */
+.group-count {
+  flex-shrink: 0; min-width: 12px; text-align: right;
+  font-size: 10.5px; font-weight: 600; color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ⋯ 常显（低透明度），＋ 仍只在悬停出现：
+   全靠悬停出现的话，用户不知道分组还能改名 / 排序 / 删除。 */
+.tree-node.group .node-actions { visibility: visible; }
+.tree-node.group .node-actions .btn-icon { opacity: 0; transition: opacity .12s; }
+.tree-node.group .node-actions .group-more { opacity: .45; }
+.tree-node.group:hover .node-actions .btn-icon,
+.tree-node.group.selected .node-actions .btn-icon { opacity: 1; }
+
+/* 组内连接：整体右移一层（26px 正好让子节点箭头对齐分组文件夹），
+   并用一条竖直引导线从分组标题连下来，把"从属"关系画出来。 */
+.tree-node.in-group { position: relative; padding-left: 26px; }
+.tree-node.in-group::before {
+  content: "";
+  position: absolute;
+  left: 14px; top: 0; bottom: 0;
+  width: 1px;
+  background: var(--border-strong);
+  opacity: .5;
+}
+/* 组内最后一条连接：引导线在行尾前收住，给出"这组到此结束"的收束感。 */
+.tree-node.in-group.last-in-group::before { bottom: 9px; }
+/* 组内连接的库/对象子树跟随右移，避免虚线落到引导线左侧。 */
+.tree-children.in-group { margin-left: 26px; }
+
+/* 空分组占位：虚线框 + 明确文案，与折叠态区分开。 */
+.tree-group-empty {
+  margin: 1px 4px 2px 26px;
+  padding: 5px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xxs);
+  color: var(--text-faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
 /* 拖放高亮：连接拖到分组节点上方时给出明确的落点反馈。 */
 .tree-node.drop-target { background: var(--accent-soft); outline: 1px dashed var(--accent); outline-offset: -1px; }
 </style>
