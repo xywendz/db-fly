@@ -826,7 +826,20 @@ onBeforeUnmount(() => {
   document.removeEventListener("mousedown", onDocMouseDown);
   onGutterMouseUp();
 });
-defineExpose({ focus: () => ta.value?.focus() });
+// 取实际要执行的文本：鼠标选中（含行号拖选）了非空内容时只取选中片段，否则取全文。
+// textarea 失焦后 selectionStart/End 依然保留，所以点击工具栏「执行」按钮也能拿到选中内容。
+function getRunText(): string {
+  const el = ta.value;
+  if (!el) return text.value;
+  const start = el.selectionStart;
+  const end = el.selectionEnd;
+  if (end > start) {
+    const selected = el.value.slice(start, end);
+    if (selected.trim()) return selected;
+  }
+  return text.value;
+}
+defineExpose({ focus: () => ta.value?.focus(), getRunText });
 </script>
 
 <template>

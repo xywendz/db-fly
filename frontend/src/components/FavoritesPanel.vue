@@ -18,11 +18,18 @@ const loading = ref(false);
 
 const editing = ref(false);
 const saving = ref(false);
-const form = reactive<{ name: string; folder: string; kind: string; connection: string; text: string }>({
+// id 为空表示新建；database/collection 不暴露在表单里，但编辑时原样带回，避免丢失元信息。
+const form = reactive<{
+  id: string; name: string; folder: string; kind: string;
+  connection: string; database: string; collection: string; text: string;
+}>({
+  id: "",
   name: "",
   folder: "",
   kind: "",
   connection: "",
+  database: "",
+  collection: "",
   text: "",
 });
 
@@ -33,6 +40,7 @@ const newFolderInput = ref<HTMLInputElement | null>(null);
 const folderDialog = ref(false);
 const folderSaving = ref(false);
 const folderForm = reactive({ oldName: "", name: "" });
+const folderNameInput = ref<HTMLInputElement | null>(null);
 
 const rootLabel = "（根目录）";
 
@@ -55,6 +63,9 @@ const grouped = computed(() => {
     (!fq || (it.folder || "") === fq);
   const root: SavedQuery[] = [];
   const map = new Map<string, SavedQuery[]>();
+  // 先用已知目录建组（含空目录），这样空目录也能显示并用组头的删除按钮删掉；
+  // 旧数据里只被收藏引用的目录由 folders 计算属性兜底。
+  for (const f of folders.value) map.set(f, []);
   for (const it of items.value) {
     if (!match(it)) continue;
     const f = it.folder || "";
@@ -66,7 +77,12 @@ const grouped = computed(() => {
   }
   const groups: { folder: string; items: SavedQuery[] }[] = [];
   if (root.length) groups.push({ folder: "", items: root });
-  for (const f of [...map.keys()].sort()) groups.push({ folder: f, items: map.get(f)! });
+  for (const f of [...map.keys()].sort()) {
+    // 搜索时只显示有命中或直接筛选的目录，避免空组刷屏；未搜索时保留空组供删除。
+    if (q && !fq && !map.get(f)!.length) continue;
+    if (fq && f !== fq) continue;
+    groups.push({ folder: f, items: map.get(f)! });
+  }
   return groups;
 });
 
@@ -121,11 +137,27 @@ function langOf(kind: string): string {
 }
 
 function openCreate() {
+  form.id = "";
   form.name = "";
   form.folder = folderFilter.value;
   form.connection = store.activeConn;
+  form.database = store.activeDb;
+  form.collection = "";
   form.kind = connKind(store.activeConn);
   form.text = store.activeTab?.type === "query" ? store.activeTab.sql || "" : "";
+  newFolderName.value = "";
+  editing.value = true;
+}
+
+function openEdit(it: SavedQuery) {
+  form.id = it.id;
+  form.name = it.name;
+  form.folder = it.folder || "";
+  form.connection = it.connection || "";
+  form.database = it.database || "";
+  form.collection = it.collection || "";
+  form.kind = it.kind || "";
+  form.text = it.text;
   newFolderName.value = "";
   editing.value = true;
 }
@@ -153,22 +185,24 @@ async function save() {
   saving.value = true;
   try {
     if (form.folder === NEW_FOLDER) await api.saveSavedFolder(folder);
+    const isEdit = !!form.id;
     const q: Omit<SavedQuery, "updated_at"> = {
-      id: "",
+      id: form.id,
       name,
       folder,
       kind: form.kind || undefined,
       connection: form.connection || undefined,
-      database: form.connection ? store.activeDb || undefined : undefined,
+      database: form.connection ? form.database || undefined : undefined,
+      collection: form.collection || undefined,
       language: form.kind ? langOf(form.kind) : "sql",
       text: form.text,
     };
     await api.saveSavedQuery(q);
     editing.value = false;
     await refresh();
-    store.notify(`已收藏「${name}」`, "ok");
+    store.notify(isEdit ? `已更新收藏「${name}」` : `已收藏「${name}」`, "ok");
   } catch (e: any) {
-    store.setStatus(e?.message ?? "创建失败", "error");
+    store.setStatus(e?.message ?? (form.id ? "更新失败" : "创建失败"), "error");
   } finally {
     saving.value = false;
   }
@@ -201,6 +235,10 @@ function openRenameFolder(name: string) {
   folderForm.oldName = name;
   folderForm.name = name;
   folderDialog.value = true;
+  void nextTick(() => {
+    folderNameInput.value?.focus();
+    folderNameInput.value?.select();
+  });
 }
 
 async function saveFolder() {
@@ -281,10 +319,10 @@ async function delFolder(name: string) {
       <template v-for="g in grouped" :key="g.folder || 'root'">
         <div class="group-head">
           <Icon name="folder" :size="12" />
-          <span class="grow">{{ g.folder || rootLabel }}</span>
+          <span class="grow" :class="{ 'folder-name': g.folder }" :title="g.folder ? `双击重命名：${g.folder}` : rootLabel" @dblclick="g.folder && openRenameFolder(g.folder)">{{ g.folder || rootLabel }}</span>
           <span class="faint">{{ g.items.length }}</span>
           <template v-if="g.folder">
-            <button class="btn btn-icon group-btn" title="重命名目录" @click="openRenameFolder(g.folder)"><Icon name="edit" :size="12" /></button>
+            <button class="btn btn-icon group-btn" title="重命名目录（也可双击目录名）" @click="openRenameFolder(g.folder)"><Icon name="edit" :size="12" /></button>
             <button class="btn btn-icon group-btn" title="删除目录" @click="delFolder(g.folder)"><Icon name="trash" :size="12" /></button>
           </template>
         </div>
@@ -294,6 +332,7 @@ async function delFolder(name: string) {
             <strong class="grow truncate" :title="it.name" style="font-size: 12px">{{ it.name }}</strong>
             <span v-if="it.kind" class="badge badge-kind">{{ it.kind }}</span>
             <button class="btn btn-icon" style="width: 20px; height: 20px" title="打开查询" @click="open(it)"><Icon name="play" :size="12" /></button>
+            <button class="btn btn-icon" style="width: 20px; height: 20px" title="编辑收藏" @click="openEdit(it)"><Icon name="edit" :size="12" /></button>
             <button class="btn btn-icon" style="width: 20px; height: 20px" title="复制语句" @click="copy(it)"><Icon name="copy" :size="12" /></button>
             <button class="btn btn-icon" style="width: 20px; height: 20px" title="删除" @click="del(it)"><Icon name="trash" :size="12" /></button>
           </div>
@@ -318,7 +357,7 @@ async function delFolder(name: string) {
       </EmptyState>
     </div>
 
-    <Modal :open="editing" title="新建收藏" :width="'540px'" :close-on-mask="false" @close="editing = false">
+    <Modal :open="editing" :title="form.id ? '编辑收藏' : '新建收藏'" :width="'540px'" :close-on-mask="false" @close="editing = false">
       <div class="fav-form">
         <div class="field"><label class="field-label">名称 *</label><input v-model="form.name" placeholder="例如：常用统计" /></div>
         <div class="field"><label class="field-label">目录</label>
@@ -356,7 +395,7 @@ async function delFolder(name: string) {
         <button class="btn" @click="editing = false">取消</button>
         <button class="btn btn-primary" :disabled="saving" @click="save">
           <span v-if="saving" class="spinner" style="width: 12px; height: 12px"></span>
-          <Icon v-else name="save" :size="13" /> 保存收藏
+          <Icon v-else name="save" :size="13" /> {{ form.id ? "保存修改" : "保存收藏" }}
         </button>
       </template>
     </Modal>
@@ -365,7 +404,7 @@ async function delFolder(name: string) {
       <div class="fav-form">
         <div class="field">
           <label class="field-label">目录名称 *</label>
-          <input v-model="folderForm.name" placeholder="例如：运维 / 报表" @keyup.enter="saveFolder" />
+          <input ref="folderNameInput" v-model="folderForm.name" placeholder="例如：运维 / 报表" @keyup.enter="saveFolder" />
         </div>
       </div>
       <template #footer>
@@ -389,6 +428,7 @@ async function delFolder(name: string) {
 .group-head { display: flex; align-items: center; gap: 5px; padding: 6px 4px 3px; color: var(--text-faint); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
 .group-head .grow { flex: 1; }
 .group-head .group-btn { width: 18px; height: 18px; }
+.group-head .folder-name { cursor: text; }
 .side-item { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; margin-bottom: 6px; background: var(--surface-2); }
 .side-pre { margin: 6px 0; max-height: 58px; overflow: hidden; color: var(--text-dim); font-size: 10px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; cursor: pointer; }
 .side-pre:hover { color: var(--text); }

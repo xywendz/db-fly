@@ -15,6 +15,9 @@ const settings = useSettings();
 const outcome = ref<QueryOutcome | null>(null);
 const loading = ref(false);
 const error = ref("");
+const editor = ref<InstanceType<typeof SqlEditor> | null>(null);
+// 翻页沿用上一次执行真正提交的文本（可能是鼠标选中的片段），避免选中态变化后翻页查到别的语句。
+const lastRunText = ref("");
 // 库：从库节点打开时由 tab.database 预选，之后的选择回写到页签，
 // 这样切走再切回（App.vue 按 tab.id 重建组件）仍然保持。
 const database = ref(props.tab.database ?? "");
@@ -75,7 +78,10 @@ onMounted(() => {
 });
 
 async function run(explain: boolean, delta = 0) {
-  if (!sql.value.trim()) {
+  // 鼠标选中语句时只执行选中片段（含行号拖选），未选中则执行编辑器全文。
+  // 翻页必须用执行时提交的原文，不能跟随之后的选中态变化。
+  const text = delta === 0 ? (editor.value?.getRunText() ?? sql.value) : lastRunText.value;
+  if (!text.trim()) {
     error.value = "请输入要执行的语句。";
     return;
   }
@@ -87,14 +93,17 @@ async function run(explain: boolean, delta = 0) {
 
   loading.value = true;
   error.value = "";
-  if (delta === 0) outcome.value = null;
-  executedMutation.value = hasMutation(sql.value);
+  if (delta === 0) {
+    outcome.value = null;
+    lastRunText.value = text;
+  }
+  executedMutation.value = hasMutation(text);
   try {
     const req = {
       conn: props.tab.conn,
       query: {
         language: language.value,
-        text: sql.value,
+        text,
         database: database.value || undefined,
         ...(paged
           ? {
@@ -140,6 +149,7 @@ function clearResult() {
   executedMutation.value = false;
   error.value = "";
   page.value = 1;
+  lastRunText.value = "";
 }
 
 async function saveFavorite() {
@@ -187,11 +197,11 @@ onUnmounted(stopResize);
 <template>
   <div class="qv">
     <div class="toolbar qv-bar">
-      <button class="btn btn-primary" :disabled="loading" title="执行 (Ctrl+Enter)" @click="run(false)">
+      <button class="btn btn-primary" :disabled="loading" title="执行选中语句（未选中则执行全部）· Ctrl+Enter" @click="run(false)">
         <span v-if="loading" class="spinner" style="width: 12px; height: 12px"></span>
         <Icon v-else name="play" :size="13" /> 执行
       </button>
-      <button class="btn" :disabled="loading" title="查看执行计划" @click="run(true)">
+      <button class="btn" :disabled="loading" title="查看执行计划（选中时仅解释选中语句）" @click="run(true)">
         <Icon name="bolt" :size="13" /> 解释
       </button>
       <span class="divider-v"></span>
@@ -238,6 +248,7 @@ onUnmounted(stopResize);
     </div>
 
     <SqlEditor
+      ref="editor"
       v-model="sql"
       :language="language"
       :conn="props.tab.conn"
