@@ -419,9 +419,13 @@ async function toggleConn(c: ConnectionConfig) {
   expandedConns.value[c.name] = open;
   store.activate(c.name);
   if (!open) return;
+  // 只有首次打开连接（建立会话 / 尚无元数据缓存）才拉取库表元数据。
+  // 连接已打开且缓存就绪时，折叠再展开只读本地缓存，不再重复请求后端刷新元数据。
+  const sessionOpened = store.openConns.includes(c.name);
+  const metadataCached = c.name in store.dbCache;
+  if (sessionOpened && metadataCached) return;
   loadingConns.value[c.name] = true;
   try {
-    // 每次打开连接都重新获取库表元数据并持久化；其余操作只读缓存。
     await store.openConnection(c.name);
   } catch (e: any) {
     store.setStatus(e?.message ?? "加载数据库失败", "error");
@@ -1151,7 +1155,7 @@ function objIcon(o: ObjectInfo) {
       <button class="btn btn-icon" title="全部折叠" @click="collapseAll">
         <Icon name="chevrons-left" :size="14" />
       </button>
-      <button class="btn btn-icon" title="刷新连接列表（库表元数据请在打开连接或刷新对象时更新）" @click="refreshAll">
+      <button class="btn btn-icon" title="刷新连接列表（库表元数据仅在首次打开连接或手动刷新时更新）" @click="refreshAll">
         <Icon name="refresh" :size="14" />
       </button>
       <button class="btn btn-icon" title="折叠资源管理器" @click="store.leftCollapsed = true">

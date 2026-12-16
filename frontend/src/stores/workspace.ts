@@ -404,8 +404,9 @@ export const useWorkspace = defineStore("workspace", () => {
   }
 
   /**
-   * 打开连接：重新获取该连接的库元数据，并在后台补齐各库对象元数据。
+   * 打开连接：建立会话并获取该连接的库元数据，在后台补齐各库对象元数据。
    * 这是除「刷新对象 / 刷新库表元数据」之外唯一允许更新元数据的入口。
+   * 资源管理器仅在首次打开（会话未建立 / 无缓存）时调用；折叠再展开只读缓存。
    */
   async function openConnection(conn: string): Promise<DatabaseInfo[]> {
     const dbs = await api.listDatabases(conn);
