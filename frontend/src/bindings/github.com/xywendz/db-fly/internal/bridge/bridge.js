@@ -73,6 +73,15 @@ export function ConnectionCapabilities(conn) {
 }
 
 /**
+ * ConnectionPassword 按需读取已保存连接的凭证，供编辑表单显示密码。
+ * @param {string} nameOrID
+ * @returns {$CancellablePromise<string>}
+ */
+export function ConnectionPassword(nameOrID) {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.ConnectionPassword", nameOrID);
+}
+
+/**
  * DeleteConnectionGroup 删除分组，组内连接回落为「未分组」（连接本身保留）。
  * @param {string} name
  * @returns {$CancellablePromise<string[] | null>}
@@ -552,6 +561,13 @@ export function SyncNow() {
 }
 
 /**
+ * @returns {$CancellablePromise<string>}
+ */
+export function SyncPassword() {
+    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncPassword");
+}
+
+/**
  * @param {string} id
  * @returns {$CancellablePromise<void>}
  */
@@ -573,13 +589,6 @@ export function SyncSetPassword(password) {
  */
 export function SyncSetPasswordSync(enabled) {
     return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncSetPasswordSync", enabled);
-}
-
-/**
- * @returns {$CancellablePromise<string>}
- */
-export function SyncPassword() {
-    return $Call.ByName("github.com/xywendz/db-fly/internal/bridge.Bridge.SyncPassword");
 }
 
 /**

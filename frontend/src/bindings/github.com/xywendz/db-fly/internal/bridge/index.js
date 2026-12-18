@@ -25,7 +25,7 @@ import * as $models from "./models.js";
  */
 
 /**
- * ImportRequest 包装一次文件导入请求。
+ * ImportRequest 包装一次导入请求（文件或粘贴文本）。
  * @typedef {$models.ImportRequest} ImportRequest
  */
 

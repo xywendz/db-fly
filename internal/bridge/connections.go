@@ -16,6 +16,11 @@ func (b *Bridge) SaveConnection(c domain.ConnectionConfig, password string, repl
 	return b.app.SaveConnection(c, password, replacePassword)
 }
 
+// ConnectionPassword 按需读取已保存连接的凭证，供编辑表单显示密码。
+func (b *Bridge) ConnectionPassword(nameOrID string) (string, error) {
+	return b.app.ConnectionPassword(nameOrID)
+}
+
 // RemoveConnection 删除连接及其凭证。
 func (b *Bridge) RemoveConnection(nameOrID string) (bool, error) {
 	if err := b.app.RemoveConnection(nameOrID); err != nil {

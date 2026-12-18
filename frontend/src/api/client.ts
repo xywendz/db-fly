@@ -91,6 +91,8 @@ export const closeConnection = (conn: string) => call<void>(raw.CloseConnection(
 export const openConnections = () => call<string[]>(raw.OpenConnections(), false);
 export const testConnection = (c: ConnectionConfig, password: string) =>
   call<ServerInfo>(raw.TestConnection(c, password), false);
+// 编辑表单按需读取已保存连接的密码（列表接口不会返回密码）。
+export const connectionPassword = (nameOrID: string) => call<string>(raw.ConnectionPassword(nameOrID), false);
 export const testSavedConnection = (id: string) => call<ServerInfo>(raw.TestSavedConnection(id), false);
 export const listKinds = () => call<KindInfo[]>(raw.ListKinds(), false);
 export const kindCapabilities = (kind: Kind) =>

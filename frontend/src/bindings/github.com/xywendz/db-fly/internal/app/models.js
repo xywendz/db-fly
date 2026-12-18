@@ -20,8 +20,9 @@
  * @property {string} [last_success_at]
  * @property {string} [last_error]
  * @property {string} [gist_id]
- * @property {boolean} password_enabled
- * @property {boolean} sync_passwords
+ * @property {boolean} password_enabled - PasswordEnabled 只暴露是否设置，绝不回传密码明文。
+ * @property {boolean} sync_passwords - SyncPasswords 表示是否把加密后的连接密码一并同步。
+ * @property {string} [rate_limited_until] - RateLimitedUntil 是 GitHub API 限流的恢复时间；未限流时为零值。
  */
 
 // In interface mode, this file is likely to contain just comments.

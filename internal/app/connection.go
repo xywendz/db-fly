@@ -59,6 +59,20 @@ func (a *App) ListConnections() ([]domain.ConnectionConfig, error) {
 	return out, nil
 }
 
+// ConnectionPassword 按需返回已保存连接的凭证明文，供编辑表单「显示密码」使用。
+// 列表接口始终剔除密码；只有显式调用本接口才会从凭证库读取。
+func (a *App) ConnectionPassword(nameOrID string) (string, error) {
+	c, err := a.cfgOf(nameOrID)
+	if err != nil {
+		return "", err
+	}
+	full, err := a.withPassword(c)
+	if err != nil {
+		return "", err
+	}
+	return full.Password, nil
+}
+
 // Preferences 返回当前用户偏好。
 func (a *App) Preferences() (config.Preferences, error) {
 	cfg, err := a.loadConfig()

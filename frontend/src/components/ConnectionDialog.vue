@@ -16,6 +16,10 @@ const defaultSQLitePath = ref("");
 const step = ref<1 | 2>(1);
 const form = ref<ConnectionConfig>(blankFor("mysql"));
 const password = ref("");
+const showPassword = ref(false);
+const passwordLoading = ref(false);
+const passwordLoaded = ref(false);
+let revealSeq = 0;
 const testing = ref(false);
 const saving = ref(false);
 const testState = ref<{ level: "ok" | "error" | "info"; text: string } | null>(null);
@@ -129,7 +133,11 @@ watch(
       const k = kinds.value.find((x) => x.kind === form.value.kind);
       if (k) form.value.port = k.default_port;
     }
+    revealSeq++;
     password.value = "";
+    showPassword.value = false;
+    passwordLoading.value = false;
+    passwordLoaded.value = false;
     testState.value = null;
     errors.value = {};
     showAdvanced.value = false;
@@ -149,7 +157,11 @@ function chooseKind(kind: Kind) {
   next.name = name;
   next.group = group;
   form.value = next;
+  revealSeq++;
   password.value = "";
+  showPassword.value = false;
+  passwordLoading.value = false;
+  passwordLoaded.value = false;
   testState.value = null;
   errors.value = {};
   extraParams.value = [];
@@ -166,6 +178,32 @@ function setParam(key: string, value: string) {
 }
 function onParamInput(key: string, e: Event) {
   setParam(key, (e.target as HTMLInputElement).value);
+}
+
+// 编辑已保存连接时表单里不带密码，首次点「显示密码」才从凭证库按需读取，
+// 避免列表/表单阶段把凭证明文拉到前端。读取失败时保持隐藏并提示。
+async function togglePassword() {
+  if (showPassword.value) {
+    showPassword.value = false;
+    return;
+  }
+  if (isEdit.value && !passwordLoaded.value && props.editing) {
+    const seq = ++revealSeq;
+    passwordLoading.value = true;
+    try {
+      const saved = await api.connectionPassword(props.editing.id || props.editing.name);
+      if (seq !== revealSeq) return;
+      password.value = saved;
+      passwordLoaded.value = true;
+      showPassword.value = true;
+    } catch (e: any) {
+      if (seq === revealSeq) store.setStatus(`读取密码失败：${e?.message ?? e}`, "error");
+    } finally {
+      if (seq === revealSeq) passwordLoading.value = false;
+    }
+    return;
+  }
+  showPassword.value = true;
 }
 
 function validate(): boolean {
@@ -192,7 +230,12 @@ async function test() {
   testing.value = true;
   testState.value = { level: "info", text: "正在测试连接…" };
   try {
-    const info = await api.testConnection(form.value, password.value);
+    // 编辑已有连接时表单不带密码，测试时用已保存凭证，但仍测试当前表单里的参数。
+    let pw = password.value;
+    if (isEdit.value && !pw && props.editing) {
+      pw = await api.connectionPassword(props.editing.id || props.editing.name);
+    }
+    const info = await api.testConnection(form.value, pw);
     testState.value = { level: "ok", text: `连接成功 · ${info.kind} ${info.version}${info.host ? " · " + info.host : ""}` };
   } catch (e: any) {
     testState.value = { level: "error", text: `连接失败：${e?.message ?? e}` };
@@ -309,11 +352,31 @@ async function save() {
         </div>
         <div v-if="cfg.showPassword" class="field">
           <label class="field-label">密码{{ form.kind === "redis" ? "（Redis 只使用密码）" : form.params?.auth === "apikey" ? "（ES API Key）" : "" }}</label>
-          <input v-model="password" type="password" :placeholder="isEdit ? '留空表示不修改' : '连接密码'" />
+          <div class="password-field">
+            <input
+              v-model="password"
+              :type="showPassword ? 'text' : 'password'"
+              :placeholder="isEdit ? '留空表示不修改' : '连接密码'"
+              autocomplete="new-password"
+            />
+            <button
+              type="button"
+              class="password-toggle"
+              :disabled="passwordLoading"
+              :title="passwordLoading ? '正在读取…' : showPassword ? '隐藏密码' : '显示密码'"
+              :aria-label="passwordLoading ? '正在读取…' : showPassword ? '隐藏密码' : '显示密码'"
+              @click="togglePassword"
+            >
+              <span v-if="passwordLoading" class="spinner" style="width: 13px; height: 13px"></span>
+              <Icon v-else :name="showPassword ? 'eye-off' : 'eye'" :size="15" />
+            </button>
+          </div>
           <span v-if="form.kind === 'elasticsearch' && form.params?.auth === 'apikey'" class="field-hint">
             填 Elasticsearch API Key（id:api_key 或 Base64 串），用户名可留空。
           </span>
-          <span v-else-if="isEdit" class="field-hint">留空则保留原有凭证</span>
+          <span v-else-if="isEdit" class="field-hint">
+            {{ passwordLoaded && showPassword ? "当前为已保存的密码，清空后保存仍保留原凭证" : "留空则保留原有凭证" }}
+          </span>
         </div>
       </div>
 
@@ -423,6 +486,19 @@ async function save() {
 
 <style scoped>
 .invalid { border-color: var(--danger); }
+.password-field { position: relative; display: flex; align-items: center; }
+.password-field input { width: 100%; padding-right: 32px; }
+/* WebView2/Chromium 自带一个密码明文切换图标，与我们的眼睛按钮重复，隐藏原生那个。 */
+.password-field input::-ms-reveal,
+.password-field input::-ms-clear { display: none !important; }
+.password-field input::-webkit-credentials-auto-fill-button { display: none !important; }
+.password-toggle {
+  position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-sm);
+  background: transparent; color: var(--text-faint); cursor: pointer;
+}
+.password-toggle:hover { color: var(--text); background: var(--surface-3); }
 .field-tip {
   display: inline-flex; align-items: center; justify-content: center;
   width: 15px; height: 15px; margin-left: 5px; border-radius: 50%;

@@ -263,6 +263,7 @@ export const ObjectType = {
  * @property {FilterCondition[] | null} [conditions] - Conditions / OrderTerms 是关系型表数据页的结构化条件，由 sqlkit 按方言生成 引用后的 WHERE / ORDER BY。与 Filter / Sort 互斥，优先级更高。
  * @property {SortTerm[] | null} [order_terms]
  * @property {number} [offset] - Offset 是分页偏移，由各模块生成方言分页子句。
+ * @property {boolean} [page_text] - TextPaged 表示自定义 SQL 文本也要按 Offset / MaxRows 分页： 关系型模块把 Text 包装为方言分页子查询，文档型模块让 Offset 覆盖文本内的 skip/from。
  * @property {number} [max_rows]
  * @property {number} [timeout_sec]
  * @property {boolean} [read_only]

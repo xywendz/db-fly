@@ -38,7 +38,7 @@ import * as domain$0 from "../domain/models.js";
  */
 
 /**
- * ImportRequest 包装一次文件导入请求。
+ * ImportRequest 包装一次导入请求（文件或粘贴文本）。
  * @typedef {Object} ImportRequest
  * @property {string} conn
  * @property {domain$0.ObjectRef} ref
