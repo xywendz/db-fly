@@ -218,8 +218,21 @@ function clearFilters() {
 }
 
 function onCellEdit(p: { rowIndex: number; column: string; value: string; isNull: boolean }) {
+  const next = p.isNull ? null : p.value;
+  const ci = colNames.value.indexOf(p.column);
+  const originalCell = ci >= 0 ? originalRows.value[p.rowIndex]?.[ci] : undefined;
+  // 改回与数据库原值一致时移除缓冲项，避免产生无意义的待提交变更。
+  if (originalCell && (originalCell.null ? null : originalCell.text) === next) {
+    const row = updateBuffer.value[p.rowIndex];
+    if (row) {
+      delete row[p.column];
+      if (!Object.keys(row).length) delete updateBuffer.value[p.rowIndex];
+    }
+    previewed.value = false;
+    return;
+  }
   if (!updateBuffer.value[p.rowIndex]) updateBuffer.value[p.rowIndex] = {};
-  updateBuffer.value[p.rowIndex][p.column] = p.isNull ? null : p.value;
+  updateBuffer.value[p.rowIndex][p.column] = next;
   previewed.value = false;
 }
 
@@ -299,15 +312,41 @@ function insertCopiedRows() {
   store.notify(`已在表格下方新增 ${copiedRows.value.length} 行并填入复制值，确认后预览应用`, "info");
 }
 
+type CellMenuTarget = { rowIndex: number; column: string; isNull: boolean };
+
+function buildGridMenuItems(cell?: CellMenuTarget): MenuItem[] {
+  const items: MenuItem[] = [];
+  if (cell) {
+    items.push({
+      label: "设为 NULL",
+      icon: "ban",
+      disabled: cell.isNull,
+      action: () =>
+        onCellEdit({ rowIndex: cell.rowIndex, column: cell.column, value: "", isNull: true }),
+    });
+    items.push({ separator: true });
+  }
+  items.push(
+    { label: `复制选中行${selectedRows.value.length ? ` (${selectedRows.value.length})` : ""}`, icon: "copy", disabled: !selectedRows.value.length, action: copySelectedRows },
+    { label: `插入复制的行${copiedRows.value.length ? ` (${copiedRows.value.length})` : ""}`, icon: "paste", disabled: !copiedRows.value.length, action: insertCopiedRows },
+  );
+  return items;
+}
+
 function openGridMenu(e: MouseEvent) {
   ctxMenu.value = {
     open: true,
     x: e.clientX,
     y: e.clientY,
-    items: [
-      { label: `复制选中行${selectedRows.value.length ? ` (${selectedRows.value.length})` : ""}`, icon: "copy", disabled: !selectedRows.value.length, action: copySelectedRows },
-      { label: `插入复制的行${copiedRows.value.length ? ` (${copiedRows.value.length})` : ""}`, icon: "paste", disabled: !copiedRows.value.length, action: insertCopiedRows },
-    ],
+    items: buildGridMenuItems(),
+  };
+}
+function openCellMenu(p: CellMenuTarget & { x: number; y: number }) {
+  ctxMenu.value = {
+    open: true,
+    x: p.x,
+    y: p.y,
+    items: buildGridMenuItems(p),
   };
 }
 
@@ -694,6 +733,7 @@ async function deleteDocByIndex(i: number) {
         :selected-rows="selectedRows"
         :draft-rows="drafts"
         @celledit="onCellEdit"
+        @cellcontextmenu="openCellMenu"
         @rowselection="selectedRows = $event"
         @draftedit="onDraftEdit"
         @draftremove="removeDraft"

@@ -25,6 +25,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: "celledit", p: { rowIndex: number; column: string; value: string; isNull: boolean }): void;
+  (e: "cellcontextmenu", p: { rowIndex: number; column: string; isNull: boolean; x: number; y: number }): void;
   (e: "rowselection", rows: number[]): void;
   (e: "draftedit", p: { rowIndex: number; column: string; value: string }): void;
   (e: "draftremove", rowIndex: number): void;
@@ -37,7 +38,14 @@ const activePage = ref(0);
 const showJson = ref(false);
 const sortState = ref<{ col: number; desc: boolean } | null>(null);
 const selectedCell = ref<{ text: string; column: string; ri: number } | null>(null);
-const editing = ref<{ pi: number; ri: number; ci: number; column: string } | null>(null);
+const editing = ref<{
+  pi: number;
+  ri: number;
+  ci: number;
+  column: string;
+  /** 进入编辑时单元格的显示内容，用于判断是否有实际修改。 */
+  original: string;
+} | null>(null);
 const draft = ref("");
 
 const page = computed(() => pages.value[Math.min(activePage.value, Math.max(0, pages.value.length - 1))]);
@@ -158,10 +166,26 @@ function isCellEditing(ri: number, ci: number) {
   return !!e && e.pi === activePage.value && e.ri === ri && e.ci === ci;
 }
 
+// 将输入框内容归一化为语义值，用于提交与「是否发生变化」比较。
+// emptyIsNull：单元格原本为 NULL 时，输入框留空也表示 NULL，避免误判为改动。
+function parseCellDraft(raw: string, emptyIsNull = false): { value: string; isNull: boolean } {
+  const isNull = raw.trim().toUpperCase() === "NULL" || (emptyIsNull && raw.trim() === "");
+  return { value: isNull ? "" : raw.replace(/\r?\n/g, " "), isNull };
+}
+
+function isCellChanged(): boolean {
+  const e = editing.value;
+  if (!e) return false;
+  const emptyIsNull = e.original === "NULL";
+  const before = parseCellDraft(e.original === "NULL" ? "" : e.original, emptyIsNull);
+  const after = parseCellDraft(draft.value, emptyIsNull);
+  return before.isNull !== after.isNull || before.value !== after.value;
+}
+
 async function startEdit(pi: number, ri: number, ci: number, column: string, cell: Cell) {
   if (!props.editable || isDeleted(ri)) return;
-  editing.value = { pi, ri, ci, column };
   const initial = effectiveDisplay(ri, ci, cell);
+  editing.value = { pi, ri, ci, column, original: initial };
   draft.value = initial === "NULL" ? "" : initial;
   await nextTick();
   // 草稿行也有同类输入框，用标记精确定位当前编辑框。
@@ -173,17 +197,48 @@ async function startEdit(pi: number, ri: number, ci: number, column: string, cel
 function commitEdit() {
   const e = editing.value;
   if (!e) return;
-  const isNull = draft.value.trim().toUpperCase() === "NULL";
-  emit("celledit", {
-    rowIndex: e.ri,
-    column: e.column,
-    value: isNull ? "" : draft.value.replace(/\r?\n/g, " "),
-    isNull,
-  });
+  // 只有内容与进入编辑时不同，才判定为单元格已编辑并触发回写缓冲。
+  if (isCellChanged()) {
+    const parsed = parseCellDraft(draft.value, e.original === "NULL");
+    emit("celledit", {
+      rowIndex: e.ri,
+      column: e.column,
+      value: parsed.value,
+      isNull: parsed.isNull,
+    });
+  }
   editing.value = null;
 }
 function cancelEdit() {
   editing.value = null;
+}
+
+// 鼠标移出正在编辑的单元格时，比较原始内容与当前内容，决定是否记为一次编辑。
+function onCellMouseLeave(ri: number, ci: number) {
+  if (!isCellEditing(ri, ci)) return;
+  commitEdit();
+}
+
+// 单元格右键：先结束可能存在的编辑态，再通知父级展示单元格级菜单（如设为 NULL）。
+function onCellContextMenu(e: MouseEvent, ri: number, ci: number, cell: Cell) {
+  if (!props.editable || isDeleted(ri)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const edit = editing.value;
+  const editingThis = !!edit && edit.pi === activePage.value && edit.ri === ri && edit.ci === ci;
+  const originalWasNull = edit?.original === "NULL";
+  const currentDraft = draft.value;
+  if (editingThis) commitEdit();
+  const isNull = editingThis
+    ? parseCellDraft(currentDraft, originalWasNull).isNull
+    : effectiveDisplay(ri, ci, cell) === "NULL";
+  emit("cellcontextmenu", {
+    rowIndex: ri,
+    column: pageColumns.value[ci]?.name ?? "",
+    isNull,
+    x: e.clientX,
+    y: e.clientY,
+  });
 }
 
 function onDraftInput(rowIndex: number, column: string, e: Event) {
@@ -343,6 +398,8 @@ defineExpose({ copyText, asText });
                 :title="effectiveDisplay(item.ri, ci, cell)"
                 @click="selectCell(item.ri, ci, cell, pageColumns[ci]?.name ?? '')"
                 @dblclick="startEdit(activePage, item.ri, ci, pageColumns[ci]?.name ?? '', cell)"
+                @mouseleave="onCellMouseLeave(item.ri, ci)"
+                @contextmenu="onCellContextMenu($event, item.ri, ci, cell)"
               >
                 <span class="cell-text" :class="{ 'cell-sizer': isCellEditing(item.ri, ci) }">{{ effectiveDisplay(item.ri, ci, cell) }}</span>
                 <input

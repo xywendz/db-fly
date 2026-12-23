@@ -69,6 +69,7 @@ const ICONS: Record<string, string[]> = {
   grid: ["M4 4h7v7H4z", "M13 4h7v7h-7z", "M4 13h7v7H4z", "M13 13h7v7h-7z"],
   settings: ["M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M12 2l1.4 2.3 2.6.5.4 2.6 2.1 1.6-1 2.5 1 2.5-2.1 1.6-.4 2.6-2.6.5L12 22l-1.4-2.3-2.6-.5-.4-2.6L5.5 15l1-2.5-1-2.5 2.1-1.6.4-2.6 2.6-.5z"],
   circle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"],
+  ban: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M5.6 5.6l12.8 12.8"],
 };
 
 const paths = computed(() => ICONS[props.name] ?? ICONS.circle);
