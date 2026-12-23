@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import type { Cell, QueryOutcome } from "@/types/domain";
 import { useWorkspace } from "@/stores/workspace";
 import Icon from "./ui/Icon.vue";
@@ -124,6 +124,7 @@ function onResizeUp() {
 onUnmounted(() => {
   document.removeEventListener("mousemove", onResizeMove);
   document.removeEventListener("mouseup", onResizeUp);
+  document.removeEventListener("mousedown", onOutsideMouseDown, true);
 });
 
 function isEdited(ri: number, column: string) {
@@ -213,11 +214,17 @@ function cancelEdit() {
   editing.value = null;
 }
 
-// 鼠标移出正在编辑的单元格时，比较原始内容与当前内容，决定是否记为一次编辑。
-function onCellMouseLeave(ri: number, ci: number) {
-  if (!isCellEditing(ri, ci)) return;
+// 点击发生在当前编辑单元格区域之外时结束编辑态（内部比较原始与当前内容决定是否记为编辑）。
+// 单元格失去焦点或鼠标移出均不改变编辑状态。
+function onOutsideMouseDown(e: MouseEvent) {
+  if (!editing.value) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest("[data-edit-cell='true']")) return;
   commitEdit();
 }
+onMounted(() => {
+  document.addEventListener("mousedown", onOutsideMouseDown, true);
+});
 
 // 单元格右键：先结束可能存在的编辑态，再通知父级展示单元格级菜单（如设为 NULL）。
 function onCellContextMenu(e: MouseEvent, ri: number, ci: number, cell: Cell) {
@@ -396,9 +403,9 @@ defineExpose({ copyText, asText });
                 :style="colStyle(pageColumns[ci]?.name ?? '')"
                 :class="{ null: cell?.null, edited: isEdited(item.ri, pageColumns[ci]?.name ?? ''), 'cell-active': selectedCell?.ri === item.ri && selectedCell?.column === pageColumns[ci]?.name }"
                 :title="effectiveDisplay(item.ri, ci, cell)"
+                :data-edit-cell="isCellEditing(item.ri, ci) ? 'true' : undefined"
                 @click="selectCell(item.ri, ci, cell, pageColumns[ci]?.name ?? '')"
                 @dblclick="startEdit(activePage, item.ri, ci, pageColumns[ci]?.name ?? '', cell)"
-                @mouseleave="onCellMouseLeave(item.ri, ci)"
                 @contextmenu="onCellContextMenu($event, item.ri, ci, cell)"
               >
                 <span class="cell-text" :class="{ 'cell-sizer': isCellEditing(item.ri, ci) }">{{ effectiveDisplay(item.ri, ci, cell) }}</span>
@@ -409,7 +416,6 @@ defineExpose({ copyText, asText });
                   data-edit="true"
                   @keydown.enter.prevent="commitEdit"
                   @keydown.esc.prevent="cancelEdit"
-                  @blur="commitEdit"
                   @click.stop
                 />
               </td>
